@@ -166,3 +166,65 @@ def test_tomeg_ellentmondas_bizonytalankent_jelenik_meg():
     }]})
     _, bizonytalan = hianyzo_es_bizonytalan_mezok(adat)
     assert any("ellentmondás" in b and "5000" in b and "4000" in b for b in bizonytalan)
+
+
+# --- Az élő API-hívás paraméterei (HTTP 400 elleni regressziós tesztek, hálózat nélkül) --------------------
+
+class _HamisValasz:
+    stop_reason = "tool_use"
+
+    def __init__(self, bemenet):
+        self.content = [type("B", (), {"type": "tool_use", "name": ee.FUVARIGENY_ESZKOZ["name"], "input": bemenet})()]
+
+
+def test_api_keres_parameterei_ervenyesek_a_modellhez(monkeypatch):
+    kapott = {}
+
+    class HamisKliens:
+        def __init__(self, api_key):
+            self.messages = self
+
+        def create(self, **kw):
+            kapott.update(kw)
+            return _HamisValasz({"ok": True})
+
+    monkeypatch.setattr(ee.anthropic, "Anthropic", HamisKliens)
+    assert ee._hivja_a_modellt("levél", "kulcs", ee.MODELL) == {"ok": True}
+    # claude-sonnet-5-5: temperature és kényszerített tool_choice → 400; a thinking a max_tokens-be számít.
+    assert "temperature" not in kapott and "top_p" not in kapott and "top_k" not in kapott
+    assert kapott["tool_choice"] == {"type": "auto"}
+    assert kapott["max_tokens"] >= 16000 and kapott["output_config"] == {"effort": "medium"}
+    assert kapott["model"] == "claude-sonnet-5-5"
+
+
+def test_api_hiba_pontos_uzenete():
+    import httpx
+    valasz = httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+                            headers={"request-id": "req_teszt123"})
+    hiba = ee.anthropic.BadRequestError(
+        "hiba", response=valasz,
+        body={"type": "error", "error": {"type": "invalid_request_error",
+                                         "message": "Your credit balance is too low to access the Anthropic API."}})
+    szoveg = ee.api_hiba_szovege(hiba)
+    assert "HTTP 400, invalid_request_error" in szoveg and "credit balance is too low" in szoveg
+    assert "req_teszt123" in szoveg and "szervezet" in szoveg
+
+
+def test_megszakadt_vagy_elutasitott_valasz(monkeypatch):
+    class HamisKliens:
+        stop = "max_tokens"
+
+        def __init__(self, api_key):
+            self.messages = self
+
+        def create(self, **kw):
+            v = _HamisValasz({})
+            v.stop_reason = HamisKliens.stop
+            return v
+
+    monkeypatch.setattr(ee.anthropic, "Anthropic", HamisKliens)
+    with pytest.raises(ee.KinyerasiHiba, match="megszakadt"):
+        ee._hivja_a_modellt("levél", "kulcs", ee.MODELL)
+    HamisKliens.stop = "refusal"
+    with pytest.raises(ee.KinyerasiHiba, match="elutasította"):
+        ee._hivja_a_modellt("levél", "kulcs", ee.MODELL)

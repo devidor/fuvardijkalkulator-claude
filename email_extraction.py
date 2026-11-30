@@ -22,7 +22,8 @@ from email_schema import FuvarIgenyAdat
 
 MODELL = "claude-sonnet-5-5"
 MAX_LEVEL_HOSSZ = 8000  # karakter; ennél hosszabb levelet levágunk, hogy a hívás költsége korlátos legyen
-MAX_TOKENS = 3000
+MAX_TOKENS = 16000  # a gondolkodás (thinking) is ebbe számít bele
+EFFORT = "medium"
 
 try:
     import anthropic
@@ -204,16 +205,39 @@ def _rovidit(szoveg: str) -> tuple[str, bool]:
     return szoveg[:MAX_LEVEL_HOSSZ], True
 
 
+def api_hiba_szovege(exc: "anthropic.APIStatusError") -> str:
+    """Az Anthropic API pontos hibaüzenete (típus + szöveg + kérésazonosító), kulcs és levéltartalom nélkül."""
+    tipus, uzenet = "", ""
+    torzs = getattr(exc, "body", None)
+    if isinstance(torzs, dict):
+        hiba = torzs.get("error") if isinstance(torzs.get("error"), dict) else torzs
+        tipus, uzenet = str(hiba.get("type") or ""), str(hiba.get("message") or "")
+    uzenet = (uzenet or str(getattr(exc, "message", "") or "")).strip()[:400]
+    azonosito = getattr(exc, "request_id", None)
+    szoveg = f"Az AI-szolgáltatás hibát adott vissza (HTTP {exc.status_code}"
+    szoveg += f", {tipus})" if tipus else ")"
+    if uzenet:
+        szoveg += f": {uzenet}"
+    if azonosito:
+        szoveg += f" [kérésazonosító: {azonosito}]"
+    if "credit balance" in uzenet.lower():
+        szoveg += (" – Az API-kulcshoz tartozó szervezetben/munkaterületen nincs felhasználható egyenleg; "
+                   "ellenőrizze, hogy a kulcs ugyanahhoz a Console-szervezethez tartozik-e, ahol az egyenleg van.")
+    return szoveg
+
+
 def _hivja_a_modellt(szoveg: str, api_kulcs: str, modell: str) -> dict:
     client = anthropic.Anthropic(api_key=api_kulcs)
     try:
         valasz = client.messages.create(
             model=modell,
             max_tokens=MAX_TOKENS,
-            temperature=0,
+            # A claude-sonnet-5-5 nem fogad el temperature-t és kényszerített tool_choice-t
+            # ("tool"/"any") – mindkettő HTTP 400. Az eszközhívást a rendszerprompt írja elő.
+            output_config={"effort": EFFORT},
             system=RENDSZERUZENET,
             tools=[FUVARIGENY_ESZKOZ],
-            tool_choice={"type": "tool", "name": FUVARIGENY_ESZKOZ["name"]},
+            tool_choice={"type": "auto"},
             messages=[{"role": "user", "content": szoveg}],
         )
     except anthropic.AuthenticationError as exc:
@@ -223,8 +247,12 @@ def _hivja_a_modellt(szoveg: str, api_kulcs: str, modell: str) -> dict:
     except anthropic.APIConnectionError as exc:
         raise KinyerasiHiba("Nem sikerült elérni az AI-szolgáltatást (hálózati hiba).") from exc
     except anthropic.APIStatusError as exc:
-        raise KinyerasiHiba(f"Az AI-szolgáltatás hibát adott vissza ({exc.status_code}).") from exc
+        raise KinyerasiHiba(api_hiba_szovege(exc)) from exc
 
+    if valasz.stop_reason == "refusal":
+        raise KinyerasiHiba("A modell biztonsági okból elutasította a levél feldolgozását.")
+    if valasz.stop_reason == "max_tokens":
+        raise KinyerasiHiba("A modell válasza túl hosszú lett és megszakadt – próbálja rövidebb levéllel.")
     for block in valasz.content:
         if getattr(block, "type", None) == "tool_use" and block.name == FUVARIGENY_ESZKOZ["name"]:
             return block.input
