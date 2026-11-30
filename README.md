@@ -36,6 +36,12 @@ rakodási terv és fuvardíj-becslés.
   előtt egy táblázat mutatja, mi hova kerül; kézzel átírt mezőt csak megerősítés után ír felül, díjparamétert
   (€/km, szorzó, profit, pótdíj, árfolyam) soha nem tölt ki.
 
+- **Gmail-integráció** (csak olvasás): az AI-fülön Gmail-fiók csatlakoztatható (OAuth 2.0); a legutóbbi 10 levél
+  közül a program kiemeli a valószínű fuvarajánlat-kéréseket, a kiválasztott levélből kinyeri az adatokat, és
+  megfelelő adatok esetén automatikusan kitölti a Rakomány és a Fuvardíj fület, **párhuzamosan** kiszámolja a
+  rakományt és a távolságot, majd a díjat, és előkészíti a fuvarajánlat-tervezetet. Lásd:
+  [Gmail-integráció](#gmail-integráció).
+
 ## Használati útmutató (röviden)
 
 1. Oldalsáv: válassza ki a pótkocsitípust; szükség esetén adja meg az eltérő szabad rakodóteret,
@@ -93,6 +99,72 @@ PDF/Excel-melléklet, duplikátumszűrés és automatikus levélküldés nincs m
 fejlesztési prompt szerinti következő fázis részei). A kinyert adatok mindig felhasználói
 jóváhagyásra/szerkesztésre várnak, mielőtt a kalkulátorba kerülnek.
 
+## Gmail-integráció
+
+### Beállítás
+
+1. Google Cloud Console: Gmail API engedélyezve, OAuth-hozzájárulási képernyő (tesztüzemmódban a használók
+   tesztfelhasználóként felvéve), **OAuth client ID** (*Web application*), az *Authorized redirect URIs* között
+   az alkalmazás pontos címe (pl. `https://fuvardijkalkulator-claude-….streamlit.app/`, helyben
+   `http://localhost:8501/`).
+2. Streamlit Secrets (Cloudon: App settings → Secrets; helyben `.streamlit/secrets.toml`, sablon:
+   `.streamlit/secrets.toml.example`):
+
+   ```toml
+   [gmail]
+   client_id = "....apps.googleusercontent.com"
+   client_secret = "..."
+   redirect_uri = "https://<az-alkalmazás-címe>.streamlit.app/"
+   ```
+
+   A titkos értékek nincsenek a forráskódban és a GitHubon; a felület sem jeleníti meg őket.
+
+### Használat
+
+1. AI e-mail-feldolgozás fül → *E-mail forrása*: **📬 Gmail-fiókból** (a kézi beillesztés továbbra is elérhető).
+2. **🔗 Gmail-fiók csatlakoztatása** – a Google bejelentkezése új lapon nyílik meg; a hozzájárulás után abban a
+   lapban folytassa. Megjelenik a csatlakoztatott Gmail-cím.
+3. **📥 Utolsó 10 e-mail lekérése** – táblázat a beérkezett levelekről; a valószínű fuvarajánlat-kérések
+   ✅ jelet kapnak, és közülük az első előre ki van választva.
+4. **🔍 Fuvaradatok kinyerése a kiválasztott levélből** – a meglévő AI-modul (Claude) kinyeri az adatokat.
+5. Ha minden számításhoz szükséges adat egyértelmű (helyek, országok, darabszám, méretek, tömeg, halmozhatóság), és
+   az *automatikus kitöltés* be van kapcsolva: (1) kitölti a Rakomány fület, (2) a Fuvardíj fület, (3) párhuzamosan
+   elindítja a rakomány- és a távolságszámítást, (4) mindkettő sikere után kiszámolja a díjat, (5) előkészíti a
+   fuvarajánlat-tervezetet (szerkeszthető, .txt-ként letölthető). Hiányzó vagy bizonytalan adatnál megáll, és
+   felsorolja, mit kell kiegészíteni; ezután az **⚡ Átadás + számítás + ajánlat** gomb indítja a folyamatot.
+6. **🔄 Ajánlat frissítése** – a Fuvardíj fülön módosított paraméterekkel (vagy kézzel megadott km-rel) újraszámol;
+   ha a fül díja eltér az ajánlatétól, a felület figyelmeztet.
+7. **Leválasztás** – a Google-hozzáférést visszavonja, és törli a munkamenetből a tokent és a levéllistát.
+
+### Biztonság
+
+- Jogosultság: kizárólag `https://www.googleapis.com/auth/gmail.readonly`. A tokencserénél a program ellenőrzi,
+  hogy a Google nem adott-e bővebb (küldési/módosítási) jogot – ha igen, a tokent visszavonja. A Gmail API-t
+  csak GET kérésekkel hívja: levelet nem küld, nem módosít, nem töröl, címkét nem állít.
+- OAuth: szerveroldali *authorization code* folyamat **PKCE**-vel; a `client_secret` csak a szerveren van. A
+  `state` egyszer használatos, 10 percig érvényes véletlen érték – ismeretlen, lejárt vagy már felhasznált
+  `state` esetén a visszairányítást elutasítja. A visszaérkezett kódot a címsorból azonnal törli.
+- Tokenek: csak az adott böngészőmunkamenet (Streamlit session) memóriájában; nincs lemezen, gyorsítótárban,
+  naplóban, és más felhasználó munkamenete nem éri el. Lejárt tokent a frissítő tokennel megújít; ha ez nem
+  sikerül (pl. visszavont engedély), leválaszt és újracsatlakoztatást kér. Az oldal újratöltésekor a kapcsolat
+  megszűnik (újra kell csatlakoztatni).
+- Levéltartalom: adatként kezelve – az AI-modul csak a kiválasztott levél tárgyát és szöveges törzsét kapja
+  (feladót, címzetteket, mellékleteket nem), a rendszerprompt pedig kifejezetten tiltja a levélben lévő
+  utasítások követését. A felület a levél szövegét nyers szövegként (nem HTML-ként) jeleníti meg.
+- Hiányzó adatot a program nem helyettesít; a díjparaméterek (€/km, szorzó, profit, pótdíj, árfolyam) soha nem
+  a levélből jönnek.
+
+### Korlátok
+
+- A visszairányítási cím (redirect URI) a fő alkalmazásra mutat, ezért élőben csak az ott telepített változat
+  csatlakoztatható; egy külön ágból telepített Cloud-alkalmazáshoz a Google-kliensnél a saját címét is fel kell venni.
+- A hitelesítés új lapon fejeződik be; a `state` a szerveren ellenőrződik, de böngészősütihez nincs kötve
+  (a Streamlit nem állít be sütit), ezért a csatlakoztatás után ellenőrizze a megjelenő Gmail-címet.
+- Mellékleteket (PDF, Excel) nem dolgoz fel, csak a nevüket jelzi. A fuvarkérés-felismerés kulcsszavas
+  (magyar/angol/német), AI-hívás nélkül – csak javaslat, a levelet mindig a felhasználó választja ki.
+- Az ajánlattervezet a Fuvardíj fül díjparamétereivel készül; a *Fuvarozó által visszaigazolt* és a *Kézi* LDM-alapnál
+  az ajánlat a tervezett elszámolási LDM-mel számol (eltérés esetén a felület figyelmeztet).
+
 ## Tesztek
 
 ```bash
@@ -102,6 +174,9 @@ python -m pytest tests
 
 A tesztek lefedik az A és B referenciapéldát (240 cm, 210 cm), a díjpéldákat (2,00 és 4,00 LDM),
 a forgatást, az átfedések kizárását, a határok betartását, a halmozási korlátokat, a kerekítést,
+a Gmail-integrációt (sikeres és sikertelen hitelesítés, state-ellenőrzés, csak olvasási jog, tokenfrissítés,
+leválasztás, API-hibák, hiányos fuvaradatok, munkamenetek elkülönülése – mockolt Google-hívásokkal), a két
+számítás tényleges párhuzamosságát és a díj/ajánlat elkészítését,
 az AI e-mail-feldolgozás sémáját és teszt üzemmódját (API-kulcs nélkül, mockolt AI-hívással) és
 – a Streamlit `AppTest` segítségével – az eredmények megjelenítését a felületen, a Rakomány fül
 mezősorrendjét és az AI-fülről a kalkulátorba történő átadást.
@@ -131,6 +206,9 @@ A tároló közvetlenül telepíthető: **Create app** → tároló, `main` ág,
 | `email_samples.py` | Mintalevelek és rögzített eredményük (teszt üzemmód, tesztek) |
 | `email_extraction.py` | AI-hívás (Anthropic/Claude), séma, gyorsítótár, hibakezelés |
 | `email_mapping.py` | Kitöltési terv: a jóváhagyott adatlap → a kalkulátor mezői (Streamlit-független) |
+| `gmail_oauth.py` | OAuth 2.0 + PKCE: `FuggoKeresTar` (state), `engedelyezesi_url`, `kod_csere`, `frissites`, `visszavonas`, `Token`, `OAuthKonfig` |
+| `gmail_client.py` | Gmail API, csak olvasás: `profil_cim`, `utolso_levelek`, `level_lekerese`, `torzs_szovege`, `ai_bemenet`, `fuvar_keres_pontszam` |
+| `ajanlat_folyamat.py` | Automatikus feldolgozás: `automatikus_akadalyok`, `adatlap_akadalyok`, `parhuzamos_szamitas` (két szál), `fuvardij_szamitas`, `ajanlat_szovege`, `folyamat` |
 | `tests/` | Automatizált tesztek |
 
 ## Korlátok és továbbfejlesztés
