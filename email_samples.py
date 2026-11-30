@@ -56,6 +56,10 @@ BUDAPEST_MUNCHEN = MintaLevel(
             "suly_kg": MEZO(500, "biztos", "raklaponkénti tömeg"),
             "halmozhato": MEZO(False),
             "halmozasi_szint": MEZO(1),
+            "raklaptipus": MEZO("EUR"),
+            "suly_megadas": MEZO("egyseg"),
+            "ossz_suly_kg": HIANYZIK(),
+            "forgathato": HIANYZIK(),
         }],
         "altalanos_megjegyzesek": ["A pontos felrakási és lerakási cím, valamint a lerakási időpont nem szerepel a levélben."],
     },
@@ -83,6 +87,8 @@ GYOR_HAMBURG = MintaLevel(
         "lerakas_datum": HIANYZIK(),
         "rakomany_megnevezese": MEZO("ipari raklapos áru és egyedi dobozos áru", "bizonytalan", "két eltérő tételtípus, pontos árumegnevezés nélkül"),
         "jarmuigeny": MEZO("hűtős felépítmény"),
+        "potkocsi_tipus": MEZO("hűtős"),
+        "kulonleges_igenyek": ["hőmérséklet-szabályozás (hűtős felépítmény)"],
         "tetelek": [
             {
                 "nev": MEZO("Ipari raklap"),
@@ -93,6 +99,8 @@ GYOR_HAMBURG = MintaLevel(
                 "suly_kg": MEZO(650, "biztos", "raklaponkénti tömeg"),
                 "halmozhato": MEZO(True),
                 "halmozasi_szint": MEZO(2),
+                "raklaptipus": MEZO("ipari"),
+                "suly_megadas": MEZO("egyseg"),
             },
             {
                 "nev": MEZO("Egyedi doboz"),
@@ -103,13 +111,75 @@ GYOR_HAMBURG = MintaLevel(
                 "suly_kg": MEZO(600, "biztos", "a levélben megadott 1800 kg összsúlyból, 3 db-ra osztva"),
                 "halmozhato": MEZO(False),
                 "halmozasi_szint": MEZO(1),
+                "raklaptipus": MEZO("egyedi"),
+                "suly_megadas": MEZO("ossz"),
+                "ossz_suly_kg": MEZO(1800),
             },
         ],
         "altalanos_megjegyzesek": ["A felrakás pontos dátuma még nem ismert, csak a hét van megadva."],
     },
 )
 
-MINTAK: dict[str, MintaLevel] = {m.cim: m for m in (BUDAPEST_MUNCHEN, GYOR_HAMBURG)}
+SZEKESFEHERVAR_WIEN = MintaLevel(
+    cim="Székesfehérvár – Wien, FTL, ADR, két felrakó (AK-2026-118)",
+    szoveg=(
+        "Tárgy: Ajánlatkérés AK-2026-118\n\n"
+        "Tisztelt Partnerünk!\n\n"
+        "A Kovács Logisztika Kft. nevében kérnék ajánlatot komplett (FTL) fuvarra. Felrakás két helyen: "
+        "8000 Székesfehérvár és 2800 Tatabánya, lerakás: AT-1230 Wien. 12 db EUR-raklap, raklaponként "
+        "120×80×160 cm, összesen 7200 kg, nem halmozható. A rakomány ADR-köteles (UN1263, 3. osztály).\n\n"
+        "Felrakás 12.03-án vagy 12.04-én, a lerakás a felrakást követő munkanapon. Az árat EUR-ban kérjük, "
+        "célárunk 1100 EUR. Válaszukat december 1-ig várjuk.\n\n"
+        "Üdvözlettel:\nNagy Anna\nKovács Logisztika Kft.\nanna.nagy@example.com\n+36 30 123 4567"
+    ),
+    adat={
+        "felrakas_hely": MEZO("Székesfehérvár", "biztos", "az első felrakóhely; a második: 2800 Tatabánya"),
+        "felrakas_orszagkod": MEZO("HU", "bizonytalan", "a városnévből és az irányítószámból következtetve"),
+        "felrakas_irsz": MEZO("8000"),
+        "felrakas_cim": HIANYZIK(),
+        "felrakas_datum": MEZO("12.03-án vagy 12.04-én", "bizonytalan", "két lehetséges nap, évszám nélkül"),
+        "lerakas_hely": MEZO("Wien"),
+        "lerakas_orszagkod": MEZO("AT", "biztos", "a levélben: AT-1230"),
+        "lerakas_irsz": MEZO("1230"),
+        "lerakas_cim": HIANYZIK(),
+        "lerakas_datum": MEZO("a felrakást követő munkanap", "bizonytalan", "a felrakás napjától függ"),
+        "rakomany_megnevezese": MEZO("ADR-köteles áru (UN1263, 3. osztály)"),
+        "jarmuigeny": HIANYZIK(),
+        "megbizo_ceg": MEZO("Kovács Logisztika Kft."),
+        "kapcsolattarto_nev": MEZO("Nagy Anna"),
+        "kapcsolattarto_email": MEZO("anna.nagy@example.com"),
+        "kapcsolattarto_telefon": MEZO("+36 30 123 4567"),
+        "hivatkozasi_szam": MEZO("AK-2026-118"),
+        "valaszadasi_hatarido": MEZO("december 1.", "bizonytalan", "évszám nélkül"),
+        "szolgaltatas": MEZO("FTL"),
+        "penznem": MEZO("EUR"),
+        "potkocsi_tipus": HIANYZIK(),
+        "felrako_helyek_szama": MEZO(2),
+        "lerako_helyek_szama": MEZO(1),
+        "ugyfel_celar": MEZO("1100 EUR"),
+        "kulonleges_igenyek": ["ADR (UN1263, 3. osztály)"],
+        "tetelek": [{
+            "nev": MEZO("EUR-raklap"),
+            "darab": MEZO(12),
+            "hossz_cm": MEZO(120),
+            "szelesseg_cm": MEZO(80),
+            "magassag_cm": MEZO(160),
+            "suly_kg": MEZO(600, "biztos", "a levélben megadott 7200 kg összes tömegből, 12 db-ra osztva"),
+            "halmozhato": MEZO(False),
+            "halmozasi_szint": MEZO(1),
+            "raklaptipus": MEZO("EUR"),
+            "suly_megadas": MEZO("ossz"),
+            "ossz_suly_kg": MEZO(7200),
+            "forgathato": HIANYZIK(),
+        }],
+        "altalanos_megjegyzesek": [
+            "Két felrakóhely van (Székesfehérvár, Tatabánya); a km-alapú díj csak az elsővel számol.",
+            "A felrakás napja nem egyértelmű, a pontos címek hiányoznak.",
+        ],
+    },
+)
+
+MINTAK: dict[str, MintaLevel] = {m.cim: m for m in (BUDAPEST_MUNCHEN, GYOR_HAMBURG, SZEKESFEHERVAR_WIEN)}
 
 
 def minta_adat(level: MintaLevel) -> FuvarIgenyAdat:

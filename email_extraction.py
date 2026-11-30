@@ -22,7 +22,7 @@ from email_schema import FuvarIgenyAdat
 
 MODELL = "claude-sonnet-5-5"
 MAX_LEVEL_HOSSZ = 8000  # karakter; ennél hosszabb levelet levágunk, hogy a hívás költsége korlátos legyen
-MAX_TOKENS = 2000
+MAX_TOKENS = 3000
 
 try:
     import anthropic
@@ -32,11 +32,14 @@ except ImportError:  # a csomag hiányában az app a teszt üzemmóddal még has
     ANTHROPIC_ELERHETO = False
 
 
-def _mezo_sema(tipus: str) -> dict:
+def _mezo_sema(tipus: str, ertekek: Optional[list[str]] = None) -> dict:
+    ertek = {"type": [tipus, "null"]}
+    if ertekek:
+        ertek["enum"] = [*ertekek, None]
     return {
         "type": "object",
         "properties": {
-            "ertek": {"type": [tipus, "null"]},
+            "ertek": ertek,
             "bizonyossag": {"type": "string", "enum": ["biztos", "bizonytalan", "hianyzik"]},
             "megjegyzes": {"type": "string"},
         },
@@ -60,8 +63,13 @@ _TETEL_SEMA = {
         "suly_kg": _SZAM_MEZO,
         "halmozhato": _LOGIKAI_MEZO,
         "halmozasi_szint": _EGESZ_MEZO,
+        "raklaptipus": _mezo_sema("string", ["EUR", "ipari", "fél", "egyedi"]),
+        "suly_megadas": _mezo_sema("string", ["egyseg", "ossz"]),
+        "ossz_suly_kg": _SZAM_MEZO,
+        "forgathato": _LOGIKAI_MEZO,
     },
-    "required": ["nev", "darab", "hossz_cm", "szelesseg_cm", "magassag_cm", "suly_kg", "halmozhato", "halmozasi_szint"],
+    "required": ["nev", "darab", "hossz_cm", "szelesseg_cm", "magassag_cm", "suly_kg", "halmozhato", "halmozasi_szint",
+                 "raklaptipus", "suly_megadas", "ossz_suly_kg", "forgathato"],
 }
 
 FUVARIGENY_ESZKOZ = {
@@ -82,13 +90,29 @@ FUVARIGENY_ESZKOZ = {
             "lerakas_datum": _SZOVEG_MEZO,
             "rakomany_megnevezese": _SZOVEG_MEZO,
             "jarmuigeny": _SZOVEG_MEZO,
+            "megbizo_ceg": _SZOVEG_MEZO,
+            "kapcsolattarto_nev": _SZOVEG_MEZO,
+            "kapcsolattarto_email": _SZOVEG_MEZO,
+            "kapcsolattarto_telefon": _SZOVEG_MEZO,
+            "hivatkozasi_szam": _SZOVEG_MEZO,
+            "valaszadasi_hatarido": _SZOVEG_MEZO,
+            "szolgaltatas": _mezo_sema("string", ["FTL", "LTL"]),
+            "penznem": _mezo_sema("string", ["EUR", "HUF"]),
+            "potkocsi_tipus": _mezo_sema("string", ["normál", "semi-mega", "mega", "hűtős"]),
+            "felrako_helyek_szama": _EGESZ_MEZO,
+            "lerako_helyek_szama": _EGESZ_MEZO,
+            "ugyfel_celar": _SZOVEG_MEZO,
+            "kulonleges_igenyek": {"type": "array", "items": {"type": "string"}},
             "tetelek": {"type": "array", "items": _TETEL_SEMA},
             "altalanos_megjegyzesek": {"type": "array", "items": {"type": "string"}},
         },
         "required": [
             "felrakas_hely", "felrakas_orszagkod", "felrakas_irsz", "felrakas_cim", "felrakas_datum",
             "lerakas_hely", "lerakas_orszagkod", "lerakas_irsz", "lerakas_cim",
-            "lerakas_datum", "rakomany_megnevezese", "jarmuigeny", "tetelek", "altalanos_megjegyzesek",
+            "lerakas_datum", "rakomany_megnevezese", "jarmuigeny", "megbizo_ceg", "kapcsolattarto_nev",
+            "kapcsolattarto_email", "kapcsolattarto_telefon", "hivatkozasi_szam", "valaszadasi_hatarido",
+            "szolgaltatas", "penznem", "potkocsi_tipus", "felrako_helyek_szama", "lerako_helyek_szama",
+            "ugyfel_celar", "kulonleges_igenyek", "tetelek", "altalanos_megjegyzesek",
         ],
     },
 }
@@ -116,8 +140,30 @@ adatot rögzíts. Szigorúan kövesd ezeket a szabályokat:
    "nem halmozható", "kettesével rakható"); egyébként "hianyzik". A `halmozasi_szint` a megadott \
    maximális egymásra rakható egységszám (pl. "kettesével halmozható" → 2, "nem halmozható" → 1); \
    ha nincs megadva, "hianyzik".
-8. A `felrakas_orszagkod` / `lerakas_orszagkod` az ország kétbetűs ISO-kódja (pl. HU, AT, DE).    Ha a levél kifejezetten megadja (pl. "HU-8000", "Ausztria"), "biztos"; ha csak egy egyértelmű    városnévből következik (pl. Budapest → HU, München → DE), "bizonytalan", megjegyzés:    "a városnévből következtetve". A `felrakas_irsz` / `lerakas_irsz` csak a levélben szereplő    irányítószám lehet (pl. "8000"), soha ne keress ki vagy találj ki irányítószámot.
-9. Az `altalanos_megjegyzesek` listában sorold fel röviden, mi hiányzik vagy bizonytalan a \
+8. A `felrakas_orszagkod` / `lerakas_orszagkod` az ország kétbetűs ISO-kódja (pl. HU, AT, DE). \
+   Ha a levél kifejezetten megadja (pl. "HU-8000", "AT-1230", "Ausztria"), "biztos"; ha csak egy \
+   egyértelmű városnévből vagy irányítószámból következik (pl. Budapest → HU), "bizonytalan", \
+   megjegyzés: "a városnévből következtetve". A `felrakas_irsz` / `lerakas_irsz` csak a levélben \
+   szereplő irányítószám lehet – soha ne keress ki vagy találj ki irányítószámot.
+9. Ha több felrakó- vagy lerakóhely van, a `felrakas_*` / `lerakas_*` mezőkbe az elsőt írd, a \
+   `felrako_helyek_szama` / `lerako_helyek_szama` mezőbe a számukat, a többit a megjegyzésbe.
+10. `szolgaltatas`: "FTL", ha a levél komplett / teljes kamionos fuvart kér; "LTL", ha \
+   részrakományt, gyűjtőfuvart kér; egyébként "hianyzik". Ne következtess a rakomány méretéből.
+11. `penznem`: csak akkor töltsd ki, ha a levél kifejezetten megnevezi, milyen pénznemben kéri az árat.
+12. `potkocsi_tipus`: csak kifejezett említés esetén ("mega", "semi-mega", "normál ponyvás", "hűtős").
+13. `kulonleges_igenyek`: rövid listaelemek a levélben kért különleges feltételekről (pl. \
+   "ADR (UN1263, 3. osztály)", "hőmérséklet 2–8 °C", "emelőhátfal", "oldalról rakodás", "vámkezelés").
+14. `ugyfel_celar`: a levélben szereplő célár vagy ármegjelölés szó szerint (pl. "1 100 EUR"); \
+   ez csak tájékoztató adat.
+15. Tételenként: `raklaptipus` "EUR" (120 × 80), "ipari" (120 × 100), "fél" (80 × 60) vagy \
+   "egyedi"; `suly_megadas` "egyseg", ha a levél egységenkénti tömeget ad, "ossz", ha a tétel \
+   összes tömegét – ilyenkor az `ossz_suly_kg` a levélbeli összes tömeg, a `suly_kg` pedig ebből \
+   osztással számolt egységsúly. Ha a kettő ellentmond egymásnak, mindkettő "bizonytalan" legyen. \
+   A `forgathato` csak kifejezett említésnél legyen kitöltve.
+16. Kétértelmű dátumnál (pl. "12.03-án vagy 12.04-én", hiányzó évszám) az `ertek` a levél \
+   szövege legyen, a `bizonyossag` "bizonytalan". Egyértelmű dátumnál ÉÉÉÉ-HH-NN formátumot használj.
+17. A kapcsolattartó adatait, a megbízó nevét és a hivatkozási számot csak a levélből vedd át.
+18. Az `altalanos_megjegyzesek` listában sorold fel röviden, mi hiányzik vagy bizonytalan a \
    fuvarszervező szempontjából (pl. hiányzó pontos cím, dátum).
 
 Ne adj szöveges választ, kizárólag a `fuvarigeny_rogzitese` eszközt hívd meg egyszer."""

@@ -24,19 +24,26 @@ rakodási terv és fuvardíj-becslés.
 - **Tervezett / visszaigazolt / tényleges LDM** külön kezelve, eltérésekkel és indokkal.
 - **Rakodási terv export** (nyomtatható HTML, visszaigazolási mezőkkel) és CSV-k.
 - **Fuvardíj**: EUR vagy HUF / LDM, minimumdíj, felárak, haszonkulcs vagy árrés.
-- **AI e-mail-feldolgozás**: beillesztett fuvarigény-e-mailből kinyeri a fuvarozási adatokat
-  (felrakás/lerakás helye, dátuma, árumegnevezés, járműigény) és a rakománytételeket a Rakomány
-  fülön megszokott sorrendben (darabszám, hosszúság, szélesség, magasság, tömeg, halmozhatóság).
-  Amit a levél nem mond ki egyértelműen, azt **nem találja ki** – hiányzóként vagy bizonytalanként
-  jelzi. Jóváhagyás/szerkesztés után egy gombnyomással átadható a kalkulátornak.
+- **AI e-mail-feldolgozás**: beillesztett fuvardíj-ajánlatkérésből kinyeri a fuvarozási adatokat
+  (felrakás/lerakás helye, országa, irányítószáma, dátuma, árumegnevezés, járműigény), az ajánlatkérés
+  adatait (megbízó, kapcsolattartó, hivatkozási szám, határidő), a kért szolgáltatást (FTL/LTL), pénznemet,
+  pótkocsitípust, különleges igényeket, és a rakománytételeket (darabszám, hosszúság, szélesség, magasság,
+  tömeg, halmozhatóság, raklaptípus). Amit a levél nem mond ki egyértelműen, azt **nem találja ki** –
+  hiányzóként vagy bizonytalanként jelzi.
+- **Párhuzamos kitöltés**: jóváhagyás után egyetlen kattintással kitölti a Rakomány fület, a pótkocsitípust,
+  a Fuvardíj fül viszonylatát, szolgáltatását és pénznemét, valamint a Visszaigazolás fület; Google
+  Maps-kulccsal a távolságot is lekéri, és azonnal megmutatja az LDM-et, a km-t és az ajánlott árat. Átadás
+  előtt egy táblázat mutatja, mi hova kerül; kézzel átírt mezőt csak megerősítés után ír felül, díjparamétert
+  (€/km, szorzó, profit, pótdíj, árfolyam) soha nem tölt ki.
 
 ## Használati útmutató (röviden)
 
 1. Oldalsáv: válassza ki a pótkocsitípust; szükség esetén adja meg az eltérő szabad rakodóteret,
    az elszámolási indexet és a kerekítést.
-2. **AI e-mail-feldolgozás** fül (opcionális): illessze be a fuvarigény-e-mailt, kattintson a
-   „Fuvaradatok kinyerése” gombra, ellenőrizze/javítsa a kinyert adatokat, majd adja át a
-   kalkulátornak. Lásd lent: [AI e-mail-feldolgozás beállítása](#ai-e-mail-feldolgozás-beállítása).
+2. **AI e-mail-feldolgozás** fül (opcionális): illessze be az ajánlatkérő e-mailt, kattintson a
+   „Fuvaradatok kinyerése” gombra, ellenőrizze/javítsa az adatlapot, nézze át a kitöltési tervet
+   (csere vagy hozzáadás), majd az „Átadás a FuvarDíj kalkulátornak” gombbal töltse ki egyszerre a
+   Rakomány, a Fuvardíj és a Visszaigazolás fület. Az eredmény-összefoglaló az AI fülön marad. Lásd lent: [AI e-mail-feldolgozás beállítása](#ai-e-mail-feldolgozás-beállítása).
 3. **Rakomány** fül: vegye fel a rakománycsoportokat (kézzel, példával, vagy az AI-fülről átadva).
    A jobb oldali eredménypanel és alatta a rakodási terv minden módosításkor újraszámolódik.
 4. **Visszaigazolás** fül: töltse le a rakodási tervet, küldje el a fuvarozónak, majd rögzítse a
@@ -56,7 +63,7 @@ streamlit run app.py
 
 ## AI e-mail-feldolgozás beállítása
 
-A funkció az Anthropic (Claude) API-t használja – **API-kulcs nélkül is kipróbálható** a két
+A funkció az Anthropic (Claude) API-t használja – **API-kulcs nélkül is kipróbálható** a három
 beépített mintalevéllel (teszt üzemmód: rögzített, kézzel ellenőrzött eredményt ad, nem hív AI-t).
 Élő feldolgozáshoz:
 
@@ -71,6 +78,15 @@ A kulcs sosincs a forráskódban. Egy e-mail feldolgozása kb. 1-2 ezer tokent h
 század dolláros nagyságrend); ugyanarra a szövegre ismételt kinyerés a folyamaton belül
 gyorsítótárazott, nem hív újra API-t. A hosszú leveleket a program az első kb. 8000 karakterre
 rövidíti, és ezt jelzi is.
+
+Az átadás utáni automatikus távolság-lekéréshez `GOOGLE_MAPS_API_KEY` kell (ugyanaz, mint a Fuvardíj fülön);
+kulcs nélkül a km-t kézzel kell megadni – az összefoglaló ezt jelzi, és Google Maps-linket ad. Ugyanarra a
+viszonylatra a lekérés gyorsítótárazott.
+
+**Mit nem vesz át a levélből**: €/km díj, LTL-szorzócsoport, alvállalkozói díj, profit, pótdíjak, árfolyam,
+elszámolási index – ezek üzleti döntések vagy a díjtáblából jönnek. Az ügyfél célára csak tájékoztatásként
+jelenik meg. Több felrakó-/lerakóhelynél csak az első kerül a Fuvardíj fülre (a km-díj egy szakasszal számol),
+hűtős igénynél a pótkocsitípus nem változik; ADR-t, hűtést, emelőhátfalat a kalkulátor nem áraz.
 
 **Korlátok**: a jelenlegi verzió csak a beillesztett szöveget dolgozza fel – postafiók-csatlakoztatás,
 PDF/Excel-melléklet, duplikátumszűrés és automatikus levélküldés nincs megvalósítva (ezek a
@@ -114,6 +130,7 @@ A tároló közvetlenül telepíthető: **Create app** → tároló, `main` ág,
 | `email_schema.py` | Kinyert fuvarigény adatszerkezete (érték / megbízhatóság / megjegyzés) |
 | `email_samples.py` | Mintalevelek és rögzített eredményük (teszt üzemmód, tesztek) |
 | `email_extraction.py` | AI-hívás (Anthropic/Claude), séma, gyorsítótár, hibakezelés |
+| `email_mapping.py` | Kitöltési terv: a jóváhagyott adatlap → a kalkulátor mezői (Streamlit-független) |
 | `tests/` | Automatizált tesztek |
 
 ## Korlátok és továbbfejlesztés

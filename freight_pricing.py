@@ -22,6 +22,11 @@ KM_LEPES = 100
 SZOLG_AUTO = "auto"  # LTL, ha az ldm 12,1 alatt van, egyébként FTL
 SZOLG_FTL = "FTL"
 SZOLG_LTL = "LTL"
+SZOLG_CIMKE = {
+    SZOLG_AUTO: "Automatikus (ldm alapján)",
+    SZOLG_FTL: "FTL – komplett rakomány",
+    SZOLG_LTL: "LTL – részrakomány",
+}
 
 
 def _tized(x: float) -> str:

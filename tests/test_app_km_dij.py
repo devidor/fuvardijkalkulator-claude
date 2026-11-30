@@ -101,4 +101,4 @@ def test_ai_atadas_kitolti_a_viszonylatot(monkeypatch):
     assert at.text_input(key="fd_f_telepules").value == "Budapest"
     assert at.text_input(key="fd_l_telepules").value == "München"
     assert at.number_input(key="fd_eur_per_km").value == 1.6  # DE export
-    assert "átkerült a 💶 Fuvardíj fülre" in s
+    assert "a 💶 Fuvardíj" in s and "Eredmény-összefoglaló" in s

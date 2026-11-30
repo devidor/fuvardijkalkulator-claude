@@ -65,8 +65,16 @@ def test_talalt_minta_pontos_es_whitespace_toleralo_egyezes():
 
 def test_eszkoz_sema_tetel_mezosorrendje():
     kotelezo = ee._TETEL_SEMA["required"]
-    assert kotelezo == ["nev", "darab", "hossz_cm", "szelesseg_cm", "magassag_cm", "suly_kg", "halmozhato", "halmozasi_szint"]
-    assert "tetelek" in ee.FUVARIGENY_ESZKOZ["input_schema"]["properties"]
+    assert kotelezo[:8] == ["nev", "darab", "hossz_cm", "szelesseg_cm", "magassag_cm", "suly_kg", "halmozhato",
+                            "halmozasi_szint"]
+    assert {"raklaptipus", "suly_megadas", "ossz_suly_kg", "forgathato"} <= set(kotelezo)
+    tulajdonsagok = ee.FUVARIGENY_ESZKOZ["input_schema"]["properties"]
+    assert "tetelek" in tulajdonsagok
+    for mezo in ("megbizo_ceg", "hivatkozasi_szam", "szolgaltatas", "penznem", "potkocsi_tipus",
+                 "felrako_helyek_szama", "ugyfel_celar", "kulonleges_igenyek"):
+        assert mezo in tulajdonsagok, mezo
+    assert tulajdonsagok["szolgaltatas"]["properties"]["ertek"]["enum"] == ["FTL", "LTL", None]
+    assert set(ee.FUVARIGENY_ESZKOZ["input_schema"]["required"]) == set(tulajdonsagok)
 
 
 # --- api_kulcs_elerheto ---------------------------------------------------------
@@ -134,3 +142,27 @@ def test_hianyos_valasz_eszkoz_nelkul_hibat_ad(monkeypatch):
     monkeypatch.setattr(ee, "_hivja_a_modellt", hamis_hivas)
     with pytest.raises(ee.KinyerasiHiba):
         ee.fuvarigeny_kinyerese("Bármilyen szöveg.", api_kulcs="hamis-kulcs")
+
+
+def test_harmadik_minta_ftl_adr_ket_felrako_osszes_tomeg():
+    from email_samples import SZEKESFEHERVAR_WIEN
+    adat = minta_adat(SZEKESFEHERVAR_WIEN)
+    assert adat.szolgaltatas.ertek == "FTL" and adat.penznem.ertek == "EUR"
+    assert adat.felrako_helyek_szama.ertek == 2 and adat.felrakas_irsz.ertek == "8000"
+    assert adat.lerakas_orszagkod.ertek == "AT" and adat.lerakas_irsz.ertek == "1230"
+    assert adat.hivatkozasi_szam.ertek == "AK-2026-118" and adat.ugyfel_celar.ertek == "1100 EUR"
+    assert adat.kulonleges_igenyek == ["ADR (UN1263, 3. osztály)"]
+    assert adat.felrakas_datum.bizonyossag == Bizonyossag.BIZONYTALAN
+    [t] = adat.tetelek
+    assert t.suly_megadas.ertek == "ossz" and t.ossz_suly_kg.ertek == 7200 and t.suly_kg.ertek == 600
+    assert t.tomeg_ellentmondas() is None
+    assert talalt_minta(SZEKESFEHERVAR_WIEN.szoveg) is SZEKESFEHERVAR_WIEN
+
+
+def test_tomeg_ellentmondas_bizonytalankent_jelenik_meg():
+    adat = FuvarIgenyAdat.from_dict({"tetelek": [{
+        "darab": {"ertek": 10, "bizonyossag": "biztos"}, "suly_kg": {"ertek": 500, "bizonyossag": "biztos"},
+        "ossz_suly_kg": {"ertek": 4000, "bizonyossag": "biztos"},
+    }]})
+    _, bizonytalan = hianyzo_es_bizonytalan_mezok(adat)
+    assert any("ellentmondás" in b and "5000" in b and "4000" in b for b in bizonytalan)

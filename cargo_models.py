@@ -15,6 +15,23 @@ RAKLAP_TIPUSOK: dict[str, Optional[tuple[float, float]]] = {
     "Egyedi méret": None,
 }
 
+# A rakománycsoport-űrlap választóinak feliratai (a felület és az AI-átadás közösen használja).
+MOD_SZABVANYOS = "Szabványos raklap"
+MOD_EGYEDI = "Egyedi rakományméret"
+MODOK = [MOD_SZABVANYOS, MOD_EGYEDI]
+
+SULY_EGYSEG = "Egy egység tömege"
+SULY_OSSZES = "Teljes tömeg"
+
+SZINT_OPCIOK: dict[str, Optional[int]] = {
+    "Nem halmozható": 1,
+    "2 szintig halmozható": 2,
+    "3 szintig halmozható": 3,
+    "4 szintig halmozható": 4,
+    "Egyedi szintszám": None,
+}
+SZINT_FORDITOTT = {szint: cimke for cimke, szint in SZINT_OPCIOK.items() if szint is not None}
+
 
 def hu(x: float, tizedes: int = 2, elojel: bool = False) -> str:
     """Magyar számformátum üzenetekhez: tizedesvessző, szóköz ezres elválasztó."""

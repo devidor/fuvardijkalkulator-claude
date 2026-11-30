@@ -16,12 +16,16 @@ import streamlit.components.v1 as components
 
 import distance as tav
 import email_extraction as ee
+import email_mapping as em
 import country_detect as cd
 import freight_pricing as fp
 import postal_lookup as irszk
 import rate_tables as rt
 from billing_config import ALAP_KEREKITES, ALAP_KG_PER_LDM, KEREKITESI_SZABALYOK, ElszamolasiKonfig
-from cargo_models import RAKLAP_TIPUSOK, RakomanyCsoport, Uzenet, validal_csoport
+from cargo_models import (
+    MOD_EGYEDI, MOD_SZABVANYOS, MODOK, RAKLAP_TIPUSOK, SULY_EGYSEG, SULY_OSSZES, SZINT_FORDITOTT, SZINT_OPCIOK,
+    RakomanyCsoport, Uzenet, validal_csoport,
+)
 from email_samples import MINTAK
 from email_schema import Bizonyossag, FuvarIgenyAdat, hianyzo_es_bizonytalan_mezok
 from ldm_tracking import ALLAPOTOK, VISSZAIGAZOLT_ALLAPOTOK, LdmKovetes, elemzes
@@ -46,22 +50,6 @@ st.set_page_config(
 # Állandók
 # ---------------------------------------------------------------------------
 
-MOD_SZABVANYOS = "Szabványos raklap"
-MOD_EGYEDI = "Egyedi rakományméret"
-MODOK = [MOD_SZABVANYOS, MOD_EGYEDI]
-
-SULY_EGYSEG = "Egy egység tömege"
-SULY_OSSZES = "Teljes tömeg"
-
-SZINT_OPCIOK = {
-    "Nem halmozható": 1,
-    "2 szintig halmozható": 2,
-    "3 szintig halmozható": 3,
-    "4 szintig halmozható": 4,
-    "Egyedi szintszám": None,
-}
-SZINT_FORDITOTT = {szint: cimke for cimke, szint in SZINT_OPCIOK.items() if szint is not None}
-
 AI_UTMUTATO = (
     "Illessze be a fuvarigényt tartalmazó e-mail szövegét. A rendszer a Rakomány fülön elvárt "
     "sorrendben (darabszám, hosszúság, szélesség, magasság, tömeg, halmozhatóság) próbálja "
@@ -70,6 +58,15 @@ AI_UTMUTATO = (
 )
 AI_TETEL_MEZOK = (("darab", "Darabszám"), ("hossz_cm", "Hosszúság (cm)"), ("szelesseg_cm", "Szélesség (cm)"),
                   ("magassag_cm", "Magasság (cm)"), ("suly_kg", "Tömeg/db (kg)"))
+NINCS_MEGADVA = "– nincs megadva –"
+AI_SZOLG = {"": NINCS_MEGADVA, "FTL": "FTL – komplett rakomány", "LTL": "LTL – részrakomány"}
+AI_PENZNEM = {"": NINCS_MEGADVA, "EUR": "EUR", "HUF": "HUF"}
+AI_POTKOCSI = {"": NINCS_MEGADVA, "normál": "Normál", "semi-mega": "Semi-mega", "mega": "Mega",
+               "hűtős": "Hűtős (nincs a kalkulátorban)"}
+AI_RAKLAP = {"egyedi": "Egyedi méret", "EUR": "EUR-raklap (120 × 80)", "ipari": "Ipari raklap (120 × 100)",
+             "fél": "Félraklap (80 × 60)"}
+AI_FORGATHATO = {"": "nem ismert", "igen": "igen", "nem": "nem"}
+AI_SULY_MOD = {"egyseg": "Egy egység tömege", "ossz": "Teljes tömeg"}
 
 LDM_ALAP_ELSZAMOLASI = "Elszámolási LDM (tervezett)"
 LDM_ALAP_VISSZAIGAZOLT = "Fuvarozó által visszaigazolt LDM"
@@ -85,11 +82,7 @@ ARAZAS_MOD = {ARAZAS_HASZONKULCS: "haszonkulcs", ARAZAS_ARRES: "arres", ARAZAS_F
 DIJALAP_KM = "Km-alapú (FTL / LTL díjtábla)"
 DIJALAP_LDM = "LDM-alapú (díj / LDM)"
 ORSZAG_KODOK = sorted(rt.ORSZAGOK)
-SZOLG_CIMKE = {
-    fp.SZOLG_AUTO: "Automatikus (ldm alapján)",
-    fp.SZOLG_FTL: "FTL – komplett rakomány",
-    fp.SZOLG_LTL: "LTL – részrakomány",
-}
+SZOLG_CIMKE = fp.SZOLG_CIMKE
 
 CSOPORT_ALAP = {
     "nev": "Rakomány",
@@ -279,8 +272,25 @@ def bizonyossag_jelveny(bizonyossag: Bizonyossag) -> str:
     return f'<span class="jelveny {stilus}">{cimke}</span>'
 
 
+def ai_mezo_cim(cimke: str, mezo) -> None:
+    """Mezőfelirat az AI-kinyerés megbízhatósági jelvényével."""
+    st.markdown(f'<div class="ai-mezo">{html.escape(cimke)} {bizonyossag_jelveny(mezo.bizonyossag)}</div>',
+                unsafe_allow_html=True)
+
+
 def ai_t_kulcs(idx: int, mezo: str) -> str:
     return f"ai_t_{idx}_{mezo}"
+
+
+def ai_halmozas_megadva(idx: int) -> None:
+    """A halmozhatóságot a felhasználó kézzel beállította – nem kell rá figyelmeztetni."""
+    st.session_state[ai_t_kulcs(idx, "halmozas_ismert")] = True
+
+
+AI_FUVAR_KULCSOK = ("f_hely", "f_orszag", "f_irsz", "f_cim", "f_datum", "l_hely", "l_orszag", "l_irsz", "l_cim",
+                    "l_datum", "arunev", "jarmu", "megbizo", "kapcs_nev", "kapcs_email", "kapcs_tel", "hivatkozas",
+                    "hatarido", "szolg", "penznem", "potkocsi", "kulonleges", "f_db", "l_db", "celar")
+AI_TETEL_EXTRA = ("nev", "halmozhato", "szint", "raklap", "suly_mod", "ossz_suly", "forgathato", "halmozas_ismert")
 
 
 def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> None:
@@ -290,97 +300,162 @@ def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> None:
     rövidebb új eredmény esetén.
     """
     adat = eredmeny.adat
-    for mezo in ("f_hely", "f_orszag", "f_irsz", "f_cim", "f_datum", "l_hely", "l_orszag", "l_irsz", "l_cim",
-                 "l_datum", "arunev", "jarmu"):
-        st.session_state.pop(f"ai_{mezo}", None)
-    st.session_state["ai_f_hely"] = adat.felrakas_hely.ertek or ""
-    st.session_state["ai_f_orszag"] = rt.normalizal_orszagkod(adat.felrakas_orszagkod.ertek) or ""
-    st.session_state["ai_f_irsz"] = str(adat.felrakas_irsz.ertek or "")
-    st.session_state["ai_l_orszag"] = rt.normalizal_orszagkod(adat.lerakas_orszagkod.ertek) or ""
-    st.session_state["ai_l_irsz"] = str(adat.lerakas_irsz.ertek or "")
-    st.session_state["ai_f_cim"] = adat.felrakas_cim.ertek or ""
-    st.session_state["ai_f_datum"] = adat.felrakas_datum.ertek or ""
-    st.session_state["ai_l_hely"] = adat.lerakas_hely.ertek or ""
-    st.session_state["ai_l_cim"] = adat.lerakas_cim.ertek or ""
-    st.session_state["ai_l_datum"] = adat.lerakas_datum.ertek or ""
-    st.session_state["ai_arunev"] = adat.rakomany_megnevezese.ertek or ""
-    st.session_state["ai_jarmu"] = adat.jarmuigeny.ertek or ""
+    ss_ = st.session_state
+    for mezo in AI_FUVAR_KULCSOK:
+        ss_.pop(f"ai_{mezo}", None)
 
-    regi_db = len(st.session_state.get("ai_tetel_indexek", []))
-    for i in range(regi_db):
-        for mezo, _ in AI_TETEL_MEZOK:
-            st.session_state.pop(ai_t_kulcs(i, mezo), None)
-        st.session_state.pop(ai_t_kulcs(i, "nev"), None)
-        st.session_state.pop(ai_t_kulcs(i, "halmozhato"), None)
-        st.session_state.pop(ai_t_kulcs(i, "szint"), None)
+    def szoveg(m) -> str:
+        return str(m.ertek).strip() if m.ismert else ""
+
+    ss_["ai_f_hely"] = szoveg(adat.felrakas_hely)
+    ss_["ai_f_orszag"] = rt.normalizal_orszagkod(adat.felrakas_orszagkod.ertek) or ""
+    ss_["ai_f_irsz"] = szoveg(adat.felrakas_irsz)
+    ss_["ai_f_cim"] = szoveg(adat.felrakas_cim)
+    ss_["ai_f_datum"] = szoveg(adat.felrakas_datum)
+    ss_["ai_l_hely"] = szoveg(adat.lerakas_hely)
+    ss_["ai_l_orszag"] = rt.normalizal_orszagkod(adat.lerakas_orszagkod.ertek) or ""
+    ss_["ai_l_irsz"] = szoveg(adat.lerakas_irsz)
+    ss_["ai_l_cim"] = szoveg(adat.lerakas_cim)
+    ss_["ai_l_datum"] = szoveg(adat.lerakas_datum)
+    ss_["ai_arunev"] = szoveg(adat.rakomany_megnevezese)
+    ss_["ai_jarmu"] = szoveg(adat.jarmuigeny)
+    ss_["ai_megbizo"] = szoveg(adat.megbizo_ceg)
+    ss_["ai_kapcs_nev"] = szoveg(adat.kapcsolattarto_nev)
+    ss_["ai_kapcs_email"] = szoveg(adat.kapcsolattarto_email)
+    ss_["ai_kapcs_tel"] = szoveg(adat.kapcsolattarto_telefon)
+    ss_["ai_hivatkozas"] = szoveg(adat.hivatkozasi_szam)
+    ss_["ai_hatarido"] = szoveg(adat.valaszadasi_hatarido)
+    szolg = szoveg(adat.szolgaltatas).upper()
+    ss_["ai_szolg"] = szolg if szolg in AI_SZOLG else ""
+    penznem = szoveg(adat.penznem).upper()
+    ss_["ai_penznem"] = penznem if penznem in AI_PENZNEM else ""
+    potkocsi = szoveg(adat.potkocsi_tipus).lower()
+    ss_["ai_potkocsi"] = potkocsi if potkocsi in AI_POTKOCSI else ""
+    ss_["ai_kulonleges"] = "; ".join(adat.kulonleges_igenyek)
+    ss_["ai_f_db"] = max(1, int(adat.felrako_helyek_szama.ertek)) if adat.felrako_helyek_szama.ismert else 1
+    ss_["ai_l_db"] = max(1, int(adat.lerako_helyek_szama.ertek)) if adat.lerako_helyek_szama.ismert else 1
+    ss_["ai_celar"] = szoveg(adat.ugyfel_celar)
+
+    for i in range(len(ss_.get("ai_tetel_indexek", []))):
+        for mezo in [m for m, _ in AI_TETEL_MEZOK] + list(AI_TETEL_EXTRA):
+            ss_.pop(ai_t_kulcs(i, mezo), None)
 
     indexek = list(range(len(adat.tetelek)))
-    for i, t in enumerate(indexek):
+    for i in indexek:
         tetel = adat.tetelek[i]
-        st.session_state[ai_t_kulcs(i, "nev")] = tetel.nev.ertek or f"AI tétel {i + 1}"
-        st.session_state[ai_t_kulcs(i, "darab")] = int(tetel.darab.ertek) if tetel.darab.ismert else 1
-        st.session_state[ai_t_kulcs(i, "hossz_cm")] = float(tetel.hossz_cm.ertek) if tetel.hossz_cm.ismert else 1.0
-        st.session_state[ai_t_kulcs(i, "szelesseg_cm")] = float(tetel.szelesseg_cm.ertek) if tetel.szelesseg_cm.ismert else 1.0
-        st.session_state[ai_t_kulcs(i, "magassag_cm")] = float(tetel.magassag_cm.ertek) if tetel.magassag_cm.ismert else 1.0
-        st.session_state[ai_t_kulcs(i, "suly_kg")] = float(tetel.suly_kg.ertek) if tetel.suly_kg.ismert else 1.0
+        ss_[ai_t_kulcs(i, "nev")] = tetel.nev.ertek or f"AI tétel {i + 1}"
+        ss_[ai_t_kulcs(i, "darab")] = int(tetel.darab.ertek) if tetel.darab.ismert else 1
+        ss_[ai_t_kulcs(i, "hossz_cm")] = float(tetel.hossz_cm.ertek) if tetel.hossz_cm.ismert else 1.0
+        ss_[ai_t_kulcs(i, "szelesseg_cm")] = float(tetel.szelesseg_cm.ertek) if tetel.szelesseg_cm.ismert else 1.0
+        ss_[ai_t_kulcs(i, "magassag_cm")] = float(tetel.magassag_cm.ertek) if tetel.magassag_cm.ismert else 1.0
+        ss_[ai_t_kulcs(i, "suly_kg")] = float(tetel.suly_kg.ertek) if tetel.suly_kg.ismert else 1.0
+        ossz = tetel.ossz_suly_kg.ismert and tetel.suly_megadas.ertek == "ossz"
+        ss_[ai_t_kulcs(i, "suly_mod")] = "ossz" if ossz else "egyseg"
+        ss_[ai_t_kulcs(i, "ossz_suly")] = float(tetel.ossz_suly_kg.ertek) if tetel.ossz_suly_kg.ismert else (
+            ss_[ai_t_kulcs(i, "suly_kg")] * ss_[ai_t_kulcs(i, "darab")])
+        raklap = str(tetel.raklaptipus.ertek or "").strip()
+        ss_[ai_t_kulcs(i, "raklap")] = raklap if raklap in AI_RAKLAP else "egyedi"
+        ss_[ai_t_kulcs(i, "forgathato")] = ("igen" if tetel.forgathato.ertek else "nem") if tetel.forgathato.ismert else ""
         if tetel.halmozasi_szint.ismert:
             szint = max(1, min(20, int(tetel.halmozasi_szint.ertek)))
-        elif tetel.halmozhato.ertek is False:
-            szint = 1
         else:
-            szint = 1  # halmozhatóság nem ismert → óvatos alapértelmezés, a figyelmeztetés jelzi
-        st.session_state[ai_t_kulcs(i, "halmozhato")] = szint > 1
-        st.session_state[ai_t_kulcs(i, "szint")] = szint
+            szint = 1  # ismeretlen vagy „nem halmozható” → óvatos alapértelmezés, a figyelmeztetés jelzi
+        ss_[ai_t_kulcs(i, "halmozas_ismert")] = tetel.halmozasi_szint.ismert or tetel.halmozhato.ismert
+        ss_[ai_t_kulcs(i, "halmozhato")] = szint > 1
+        ss_[ai_t_kulcs(i, "szint")] = szint
 
-    st.session_state["ai_tetel_indexek"] = indexek
-    st.session_state["ai_eredmeny"] = eredmeny
-    st.session_state.pop("ai_atadott_db", None)
+    ss_["ai_tetel_indexek"] = indexek
+    ss_["ai_eredmeny"] = eredmeny
+    ss_.pop("ai_atadas", None)
+
+
+def ai_adatlap() -> em.Adatlap:
+    """Az AI-fül szerkesztett mezőiből az átadandó adatlap."""
+    ss_ = st.session_state
+    tetelek = []
+    for i in ss_.get("ai_tetel_indexek", []):
+        darab = int(ss_.get(ai_t_kulcs(i, "darab")) or 0)
+        ossz = ss_.get(ai_t_kulcs(i, "suly_mod")) == "ossz"
+        ossz_suly = float(ss_.get(ai_t_kulcs(i, "ossz_suly")) or 0)
+        suly = ossz_suly / darab if ossz and darab else float(ss_.get(ai_t_kulcs(i, "suly_kg")) or 0)
+        tetelek.append(em.TetelLap(
+            nev=str(ss_.get(ai_t_kulcs(i, "nev")) or ""),
+            darab=darab,
+            hossz_cm=float(ss_.get(ai_t_kulcs(i, "hossz_cm")) or 0),
+            szelesseg_cm=float(ss_.get(ai_t_kulcs(i, "szelesseg_cm")) or 0),
+            magassag_cm=float(ss_.get(ai_t_kulcs(i, "magassag_cm")) or 0),
+            suly_kg=suly,
+            szint=int(ss_.get(ai_t_kulcs(i, "szint")) or 1),
+            halmozas_ismert=bool(ss_.get(ai_t_kulcs(i, "halmozas_ismert"), True)),
+            raklaptipus=ss_.get(ai_t_kulcs(i, "raklap")) or "egyedi",
+            suly_megadas="ossz" if ossz else "egyseg",
+            ossz_suly_kg=ossz_suly if ossz else 0.0,
+            forgathato={"igen": True, "nem": False}.get(ss_.get(ai_t_kulcs(i, "forgathato")) or ""),
+        ))
+    return em.Adatlap(
+        f_hely=ss_.get("ai_f_hely", ""), f_orszag=ss_.get("ai_f_orszag", ""), f_irsz=ss_.get("ai_f_irsz", ""),
+        f_datum=ss_.get("ai_f_datum", ""), l_hely=ss_.get("ai_l_hely", ""), l_orszag=ss_.get("ai_l_orszag", ""),
+        l_irsz=ss_.get("ai_l_irsz", ""), l_datum=ss_.get("ai_l_datum", ""), hivatkozas=ss_.get("ai_hivatkozas", ""),
+        szolgaltatas=ss_.get("ai_szolg", ""), penznem=ss_.get("ai_penznem", ""), potkocsi=ss_.get("ai_potkocsi", ""),
+        felrako_db=int(ss_.get("ai_f_db") or 1), lerako_db=int(ss_.get("ai_l_db") or 1),
+        kulonleges=[x.strip() for x in (ss_.get("ai_kulonleges") or "").split(";") if x.strip()],
+        celar=ss_.get("ai_celar", ""), tetelek=tetelek,
+    )
+
+
+AI_CELMEZOK = ("pk_tipus", "fd_f_orszag", "fd_f_irsz", "fd_f_telepules", "fd_l_orszag", "fd_l_irsz",
+               "fd_l_telepules", "fd_km", "fd_szolg", "penznem", "viszonylat", "hivatkozas")
+
+
+def ai_kitoltesi_terv() -> em.KitoltesiTerv:
+    ss_ = st.session_state
+    return em.kitoltesi_terv(
+        ai_adatlap(), {kulcs: ss_.get(kulcs) for kulcs in AI_CELMEZOK}, alap_allapot(),
+        ss_.get("ai_forras"), ss_.get("ai_atadas_mod", em.ATADAS_CSERE), bool(tav.google_kulcs()),
+        len(ss_.get("csoport_idk", [])),
+    )
 
 
 def atad_a_kalkulatornak() -> None:
-    """A szerkesztett AI-adatlap tételeit átadja a Rakomány fülnek, mint új csoportokat."""
-    indexek = st.session_state.get("ai_tetel_indexek", [])
-    hozzaadott, kihagyott = 0, 0
-    for i in indexek:
-        darab = st.session_state.get(ai_t_kulcs(i, "darab"), 0)
-        hossz = st.session_state.get(ai_t_kulcs(i, "hossz_cm"), 0)
-        szel = st.session_state.get(ai_t_kulcs(i, "szelesseg_cm"), 0)
-        mag = st.session_state.get(ai_t_kulcs(i, "magassag_cm"), 0)
-        suly = st.session_state.get(ai_t_kulcs(i, "suly_kg"), 0)
-        if not all(ertek and ertek > 0 for ertek in (darab, hossz, szel, mag, suly)):
-            kihagyott += 1
-            continue
-        szint = int(st.session_state.get(ai_t_kulcs(i, "szint"), 1))
-        szint_cimke = SZINT_FORDITOTT.get(szint, "Egyedi szintszám")
-        csoport_hozzaad(
-            nev=str(st.session_state.get(ai_t_kulcs(i, "nev")) or f"AI tétel {i + 1}"),
-            mod=MOD_EGYEDI, hossz=float(hossz), szel=float(szel), mag=float(mag), darab=int(darab),
-            suly_mod=SULY_EGYSEG, suly=float(suly), szint_opcio=szint_cimke, szint_egyedi=szint,
-        )
-        hozzaadott += 1
-    st.session_state["ai_atadott_db"] = hozzaadott
-    st.session_state["ai_atadott_kihagyva"] = kihagyott
+    """A kitöltési terv végrehajtása: Rakomány, oldalsáv, Visszaigazolás és Fuvardíj egyszerre."""
+    ss_ = st.session_state
+    terv_ = ai_kitoltesi_terv()
+    felulir = bool(ss_.get("ai_felulir"))
 
-    felrakas = (st.session_state.get("ai_f_hely") or "").strip()
-    lerakas = (st.session_state.get("ai_l_hely") or "").strip()
-    if (felrakas or lerakas) and not st.session_state.get("viszonylat"):
-        st.session_state["viszonylat"] = f"{felrakas or '?'} – {lerakas or '?'}"
+    if terv_.csoportok:
+        if terv_.csere:
+            for gid in list(ss_.csoport_idk):
+                csoport_torol(gid)
+        for adatok in terv_.csoportok:
+            csoport_hozzaad(**adatok)
 
-    # Fuvardíj fül: ország, irányítószám, település → km-alapú díjszámítás.
-    atadott_viszonylat = False
-    for elotag, telepules in (("f", felrakas), ("l", lerakas)):
-        kod = rt.normalizal_orszagkod(st.session_state.get(f"ai_{elotag}_orszag"))
-        if kod:
-            st.session_state[f"fd_{elotag}_orszag"] = kod
-            atadott_viszonylat = True
-        st.session_state[f"fd_{elotag}_irsz"] = (st.session_state.get(f"ai_{elotag}_irsz") or "").strip()
-        st.session_state[f"fd_{elotag}_telepules"] = telepules
-        if kod and st.session_state[f"fd_{elotag}_irsz"] and not telepules:
-            irsz_valtozott(elotag)
-    if atadott_viszonylat:
-        orszag_valtozott()
-        st.session_state["fd_km"] = 0.0
-    st.session_state["ai_atadott_viszonylat"] = atadott_viszonylat
+    beallitas = terv_.beallitando(felulir)
+    for kulcs, ertek in beallitas.items():
+        ss_[kulcs] = ertek
+    if "pk_tipus" in beallitas:
+        potkocsi_tipus_valtozott()
+    if {"fd_f_orszag", "fd_l_orszag"} & beallitas.keys():
+        javaslat_frissitese()
+    for elotag in ("f", "l"):
+        if (ss_.get(f"fd_{elotag}_irsz") or "").strip() and not (ss_.get(f"fd_{elotag}_telepules") or "").strip():
+            irsz_valtozott(elotag, orszag_rogzitett=bool(ss_.get(f"fd_{elotag}_orszag")))
+
+    # Távolság: új viszonylatnál a régi km érvénytelen.
+    ss_.fd_km = 0.0
+    for kulcs in ("fd_km_forras", "fd_km_hiba"):
+        ss_.pop(kulcs, None)
+    honnan = tav.cim_szoveg(ss_.fd_f_orszag, ss_.get("fd_f_irsz") or "", ss_.get("fd_f_telepules") or "")
+    hova = tav.cim_szoveg(ss_.fd_l_orszag, ss_.get("fd_l_irsz") or "", ss_.get("fd_l_telepules") or "")
+    if terv_.km_lekeres:
+        km_lekerese(honnan, hova, tav.google_kulcs())
+
+    # Mit írt be az AI – a következő átadás ehhez méri a kézi módosítást.
+    ss_["ai_forras"] = {kulcs: ss_.get(kulcs) for kulcs in AI_CELMEZOK if kulcs in beallitas or kulcs == "fd_km"}
+    ss_["ai_atadas"] = {
+        "csoportok": len(terv_.csoportok), "kihagyott": terv_.kihagyott_tetelek, "csere": terv_.csere,
+        "km_lekeres": terv_.km_lekeres, "maps_link": tav.utvonal_link(honnan, hova),
+        "megerositetlen": 0 if felulir else len(terv_.megerosites_kell),
+    }
 
 
 def potkocsi_tipus_valtozott() -> None:
@@ -517,14 +592,20 @@ def telepules_valasztva(elotag: str) -> None:
     ss_[f"fd_{elotag}_felismeres"] = f"Kiválasztva: {nev} ({o}) – {t}, {i}"
 
 
+@st.cache_data(ttl=7 * 24 * 3600, max_entries=500, show_spinner=False)
+def tavolsag_gyorsitotarral(honnan: str, hova: str, _kulcs: str) -> float:
+    """Ugyanarra a viszonylatra ne induljon újabb (fizetős) Google-hívás. Hibát nem tárol."""
+    return tav.google_tavolsag(honnan, hova, _kulcs).km
+
+
 def km_lekerese(honnan: str, hova: str, kulcs: str) -> None:
     try:
-        t = tav.google_tavolsag(honnan, hova, kulcs)
+        km = tavolsag_gyorsitotarral(honnan, hova, kulcs)
     except tav.TavolsagHiba as exc:
         st.session_state.fd_km_hiba = str(exc)
         return
-    st.session_state.fd_km = float(round(t.km))
-    st.session_state.fd_km_forras = f"Google Maps: {szam(t.km, 1)} km ({honnan} → {hova})"
+    st.session_state.fd_km = float(round(km))
+    st.session_state.fd_km_forras = f"Google Maps: {szam(km, 1)} km ({honnan} → {hova})"
     st.session_state.pop("fd_km_hiba", None)
 
 
@@ -533,16 +614,21 @@ def alaphelyzet() -> None:
         del st.session_state[kulcs]
 
 
-def allapot_init() -> None:
+def alap_allapot() -> dict:
+    """Az alkalmazás alapértékei (az AI-átadás ezekhez méri, mit módosított kézzel a felhasználó)."""
     alap_pk = POTKOCSI_TIPUSOK[ALAP_TIPUS]
-    for kulcs, ertek in {
+    return {
         "pk_tipus": ALAP_TIPUS, "pk_hossz": float(alap_pk.hossz_cm), "pk_szel": float(alap_pk.szelesseg_cm),
         "pk_mag": float(alap_pk.magassag_cm), "pk_teherbiras": ALAP_TEHERBIRAS_KG, "pk_szabad": False,
         "kg_per_ldm": ALAP_KG_PER_LDM, "kerekites": ALAP_KEREKITES, "idokorlat": 3.0,
         "fd_dijalap": DIJALAP_KM, "fd_f_orszag": rt.HAZAI, "fd_l_orszag": "AT", "fd_km": 0.0,
         "fd_eur_per_km": rt.javasolt_eur_per_km(rt.viszonylat(rt.HAZAI, "AT")), "fd_szolg": fp.SZOLG_AUTO,
-        "fd_csoport": -1, "arfolyam": 400.0,
-    }.items():
+        "fd_csoport": -1, "arfolyam": 400.0, "penznem": "EUR",
+    }
+
+
+def allapot_init() -> None:
+    for kulcs, ertek in alap_allapot().items():
         st.session_state.setdefault(kulcs, ertek)
     for kulcs, forras in (("pk_szabad_hossz", "pk_hossz"), ("pk_szabad_szel", "pk_szel"), ("pk_szabad_mag", "pk_mag")):
         st.session_state.setdefault(kulcs, st.session_state[forras])
@@ -657,6 +743,8 @@ tab_ai, tab_rakomany, tab_visszaig, tab_dij, tab_eredmeny, tab_sugo = st.tabs(
 # AI e-mail-feldolgozás fül
 # ---------------------------------------------------------------------------
 
+ai_osszegzo_hely = None
+
 with tab_ai:
     st.markdown(AI_UTMUTATO)
 
@@ -730,11 +818,62 @@ with tab_ai:
             st.text_input("Lerakási időpont", key="ai_l_datum", label_visibility="collapsed")
         r3, r4 = st.columns(2)
         with r3:
-            st.markdown(f'<div class="ai-mezo">Rakomány megnevezése {bizonyossag_jelveny(adat.rakomany_megnevezese.bizonyossag)}</div>', unsafe_allow_html=True)
+            ai_mezo_cim("Rakomány megnevezése", adat.rakomany_megnevezese)
             st.text_input("Rakomány megnevezése", key="ai_arunev", label_visibility="collapsed")
         with r4:
-            st.markdown(f'<div class="ai-mezo">Járműigény {bizonyossag_jelveny(adat.jarmuigeny.bizonyossag)}</div>', unsafe_allow_html=True)
+            ai_mezo_cim("Járműigény", adat.jarmuigeny)
             st.text_input("Járműigény", key="ai_jarmu", label_visibility="collapsed")
+
+        st.markdown("##### Ajánlatkérés és szolgáltatás")
+        a1, a2 = st.columns(2)
+        with a1:
+            ai_mezo_cim("Megbízó", adat.megbizo_ceg)
+            st.text_input("Megbízó", key="ai_megbizo", label_visibility="collapsed")
+            ai_mezo_cim("Kapcsolattartó", adat.kapcsolattarto_nev)
+            st.text_input("Kapcsolattartó", key="ai_kapcs_nev", label_visibility="collapsed")
+            e1, e2 = st.columns(2)
+            with e1:
+                ai_mezo_cim("E-mail", adat.kapcsolattarto_email)
+                st.text_input("Kapcsolattartó e-mail", key="ai_kapcs_email", label_visibility="collapsed")
+            with e2:
+                ai_mezo_cim("Telefon", adat.kapcsolattarto_telefon)
+                st.text_input("Kapcsolattartó telefon", key="ai_kapcs_tel", label_visibility="collapsed")
+        with a2:
+            ai_mezo_cim("Hivatkozási szám", adat.hivatkozasi_szam)
+            st.text_input("Hivatkozási szám", key="ai_hivatkozas", label_visibility="collapsed")
+            ai_mezo_cim("Válaszadási határidő", adat.valaszadasi_hatarido)
+            st.text_input("Válaszadási határidő", key="ai_hatarido", label_visibility="collapsed")
+            s1, s2 = st.columns(2)
+            with s1:
+                ai_mezo_cim("Kért szolgáltatás", adat.szolgaltatas)
+                st.selectbox("Kért szolgáltatás", list(AI_SZOLG), format_func=AI_SZOLG.get, key="ai_szolg",
+                             label_visibility="collapsed")
+            with s2:
+                ai_mezo_cim("Pénznem", adat.penznem)
+                st.selectbox("Pénznem", list(AI_PENZNEM), format_func=AI_PENZNEM.get, key="ai_penznem",
+                             label_visibility="collapsed")
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            ai_mezo_cim("Pótkocsitípus", adat.potkocsi_tipus)
+            st.selectbox("Pótkocsitípus", list(AI_POTKOCSI), format_func=AI_POTKOCSI.get, key="ai_potkocsi",
+                         label_visibility="collapsed")
+        with b2:
+            ai_mezo_cim("Felrakóhelyek száma", adat.felrako_helyek_szama)
+            st.number_input("Felrakóhelyek száma", min_value=1, max_value=20, step=1, key="ai_f_db",
+                            label_visibility="collapsed")
+        with b3:
+            ai_mezo_cim("Lerakóhelyek száma", adat.lerako_helyek_szama)
+            st.number_input("Lerakóhelyek száma", min_value=1, max_value=20, step=1, key="ai_l_db",
+                            label_visibility="collapsed")
+        k1, k2 = st.columns(2)
+        with k1:
+            st.markdown('<div class="ai-mezo">Különleges igények (pontosvesszővel elválasztva)</div>',
+                        unsafe_allow_html=True)
+            st.text_input("Különleges igények", key="ai_kulonleges", label_visibility="collapsed",
+                          placeholder="pl. ADR; emelőhátfal")
+        with k2:
+            ai_mezo_cim("Ügyfél célára (csak tájékoztató)", adat.ugyfel_celar)
+            st.text_input("Ügyfél célára", key="ai_celar", label_visibility="collapsed")
 
         st.markdown("##### Rakománytételek")
         st.caption("Sorrend: darabszám, hosszúság, szélesség, magasság, tömeg, halmozhatóság – mint a Rakomány fülön.")
@@ -745,24 +884,51 @@ with tab_ai:
             tetel = adat.tetelek[i]
             with st.container(border=True):
                 st.markdown(f'<div class="ai-tetel-cim">{i + 1}. tétel</div>', unsafe_allow_html=True)
-                st.text_input("Megnevezés", key=ai_t_kulcs(i, "nev"))
-                c = st.columns(3) + st.columns(2)
-                for (mezo, cimke), oszlop in zip(AI_TETEL_MEZOK, c):
+                n1, n2 = st.columns([3, 2])
+                n1.text_input("Megnevezés", key=ai_t_kulcs(i, "nev"))
+                with n2:
+                    ai_mezo_cim("Raklaptípus", tetel.raklaptipus)
+                    st.selectbox("Raklaptípus", list(AI_RAKLAP), format_func=AI_RAKLAP.get, key=ai_t_kulcs(i, "raklap"),
+                                 label_visibility="collapsed")
+                c = st.columns(2) + st.columns(2)
+                for (mezo, cimke), oszlop in zip(AI_TETEL_MEZOK[:4], c):
                     with oszlop:
-                        st.markdown(f'<div class="ai-mezo">{cimke} {bizonyossag_jelveny(getattr(tetel, mezo).bizonyossag)}</div>',
-                                    unsafe_allow_html=True)
+                        ai_mezo_cim(cimke, getattr(tetel, mezo))
                         if mezo == "darab":
                             st.number_input(cimke, key=ai_t_kulcs(i, mezo), min_value=1, step=1, label_visibility="collapsed")
                         else:
                             st.number_input(cimke, key=ai_t_kulcs(i, mezo), min_value=0.1, step=1.0, format="%.1f",
                                             label_visibility="collapsed")
-                h1, h2 = st.columns([1, 2])
-                h1.markdown(f'<div class="ai-mezo">Halmozhatóság {bizonyossag_jelveny(tetel.halmozhato.bizonyossag)}</div>', unsafe_allow_html=True)
-                h1.checkbox("Halmozható", key=ai_t_kulcs(i, "halmozhato"), label_visibility="collapsed")
-                if st.session_state.get(ai_t_kulcs(i, "halmozhato")):
-                    h2.number_input("Max. egymásra rakható egység", key=ai_t_kulcs(i, "szint"), min_value=2, max_value=20, step=1)
-                else:
-                    st.session_state[ai_t_kulcs(i, "szint")] = 1
+                w1, w2 = st.columns(2)
+                with w1:
+                    ai_mezo_cim("Tömeg megadása", tetel.suly_megadas)
+                    st.radio("Tömeg megadása", list(AI_SULY_MOD), format_func=AI_SULY_MOD.get,
+                             key=ai_t_kulcs(i, "suly_mod"), horizontal=True, label_visibility="collapsed")
+                with w2:
+                    if st.session_state.get(ai_t_kulcs(i, "suly_mod")) == "ossz":
+                        ai_mezo_cim("Teljes tömeg (kg)", tetel.ossz_suly_kg)
+                        st.number_input("Teljes tömeg (kg)", key=ai_t_kulcs(i, "ossz_suly"), min_value=0.1, step=10.0,
+                                        format="%.1f", label_visibility="collapsed")
+                        db = int(st.session_state.get(ai_t_kulcs(i, "darab")) or 1)
+                        st.caption(f"Egységenként: {szam(float(st.session_state[ai_t_kulcs(i, 'ossz_suly')]) / db, 1)} kg")
+                    else:
+                        ai_mezo_cim("Tömeg/db (kg)", tetel.suly_kg)
+                        st.number_input("Tömeg/db (kg)", key=ai_t_kulcs(i, "suly_kg"), min_value=0.1, step=1.0,
+                                        format="%.1f", label_visibility="collapsed")
+                h1, h2, h3 = st.columns(3)
+                with h1:
+                    ai_mezo_cim("Halmozhatóság", tetel.halmozhato)
+                    st.checkbox("Halmozható", key=ai_t_kulcs(i, "halmozhato"), on_change=ai_halmozas_megadva, args=(i,))
+                with h2:
+                    if st.session_state.get(ai_t_kulcs(i, "halmozhato")):
+                        st.number_input("Max. egymásra rakható egység", key=ai_t_kulcs(i, "szint"), min_value=2,
+                                        max_value=20, step=1)
+                    else:
+                        st.session_state[ai_t_kulcs(i, "szint")] = 1
+                with h3:
+                    ai_mezo_cim("90°-kal forgatható", tetel.forgathato)
+                    st.selectbox("Forgatható", list(AI_FORGATHATO), format_func=AI_FORGATHATO.get,
+                                 key=ai_t_kulcs(i, "forgathato"), label_visibility="collapsed")
 
         hianyzik, bizonytalan = hianyzo_es_bizonytalan_mezok(adat)
         uzenetek = [Uzenet("hiba", f"Hiányzó adat: {h}") for h in hianyzik]
@@ -770,22 +936,22 @@ with tab_ai:
         uzenetek += [Uzenet("info", m) for m in adat.altalanos_megjegyzesek]
         uzenetek_megjelenitese(uzenetek)
 
+        st.markdown("##### Kitöltési terv")
+        st.caption("Átadás előtt: melyik adat melyik fül melyik mezőjébe kerül. A díjparamétereket (€/km, "
+                   "LTL-szorzó, profit, pótdíjak, árfolyam) az átadás soha nem módosítja.")
+        st.radio("Átadás módja", [em.ATADAS_CSERE, em.ATADAS_HOZZAADAS], key="ai_atadas_mod", horizontal=True)
+        kitoltesi_terv = ai_kitoltesi_terv()
+        st.dataframe(pd.DataFrame([{
+            "Mező": m.felirat, "Fül": m.ful, "Jelenlegi érték": m.megjelenites[0], "Új érték": m.megjelenites[1],
+            "Állapot": m.allapot, "Megjegyzés": m.megjegyzes,
+        } for m in kitoltesi_terv.mezok]), hide_index=True, width="stretch")
+        uzenetek_megjelenitese(kitoltesi_terv.figyelmeztetesek)
+        if kitoltesi_terv.megerosites_kell:
+            st.checkbox(f"Felülírhatók a kézzel módosított mezők ({len(kitoltesi_terv.megerosites_kell)} db)",
+                        key="ai_felulir")
+
         st.button("➕ Átadás a FuvarDíj kalkulátornak", on_click=atad_a_kalkulatornak, type="primary", width="stretch")
-        if "ai_atadott_db" in st.session_state:
-            db, kihagyva = st.session_state["ai_atadott_db"], st.session_state.get("ai_atadott_kihagyva", 0)
-            if db:
-                uzenet = (f"{db} rakománytétel átadva a 📦 Rakomány fülnek. Nyissa meg azt a fület az "
-                          "ellenőrzéshez és a forgathatóság / ráterhelhetőség pontosításához.")
-                if kihagyva:
-                    uzenet += f" {kihagyva} tétel kimaradt hiányzó alapadat (darab, méret vagy tömeg) miatt."
-                if st.session_state.get("ai_atadott_viszonylat"):
-                    uzenet += " A viszonylat (ország, irányítószám, település) átkerült a 💶 Fuvardíj fülre."
-                st.markdown(uzenet_html(Uzenet("ok", uzenet)), unsafe_allow_html=True)
-            else:
-                st.markdown(uzenet_html(Uzenet(
-                    "hiba", "Egyetlen tétel sem adható át – minden tételből hiányzik legalább a darabszám, "
-                    "egy méret vagy a tömeg.",
-                )), unsafe_allow_html=True)
+        ai_osszegzo_hely = st.container()
 
 # ---------------------------------------------------------------------------
 # Rakomány fül – bemenet
@@ -1555,6 +1721,14 @@ with tab_sugo:
         r"""
 ### Használati útmutató
 
+0. **AI e-mail-feldolgozás** fül: illessze be az ajánlatkérő e-mailt (vagy töltsön be egy mintát), és kattintson
+   a *Fuvaradatok kinyerése* gombra. Ellenőrizze és szükség szerint javítsa az adatlapot – a jelvények mutatják, mi
+   felismert, bizonytalan vagy hiányzó. A *Kitöltési terv* táblázat megmutatja, melyik adat melyik fül melyik
+   mezőjébe kerül. Az *Átadás* egyetlen kattintással kitölti a Rakomány fület (alapértelmezés: a korábbi rakomány
+   cseréje), a pótkocsitípust, a Fuvardíj fül viszonylatát, szolgáltatását és pénznemét, valamint a Visszaigazolás
+   fül viszonylatát és hivatkozását; Google Maps-kulccsal a távolságot is lekéri. Az eredmény-összefoglaló azonnal
+   mutatja az LDM-et, a km-t és az ajánlott árat, vagy azt, ami még hiányzik. A díjparamétereket (€/km, szorzó,
+   profit, pótdíjak, árfolyam) az átadás soha nem módosítja, és a kézzel átírt mezőket csak megerősítés után írja felül.
 1. **Pótkocsi** (oldalsáv): válassza ki a típust (Normál 1360 × 245 × 270 cm, Semi-mega 285 cm, Mega 300 cm
    belmagasság). Ha a rakodótér egy része nem használható, jelölje be *„A szabad rakodótér eltér a névlegestől”*
    opciót, és adja meg a szabad méreteket.
@@ -1655,3 +1829,79 @@ with osszegzo_hely:
             f'<span class="zold">🧾 elszámolási {szam(terv.elszamolas.elszamolasi_ldm)} LDM</span>{dij_csik}{allapot_jel}</div>',
             unsafe_allow_html=True,
         )
+
+# ---------------------------------------------------------------------------
+# AI-fül: eredmény-összefoglaló az átadás után (a díjszámítás lefutása után töltődik ki)
+# ---------------------------------------------------------------------------
+
+atadas = ss.get("ai_atadas")
+if ai_osszegzo_hely is not None and atadas:
+    with ai_osszegzo_hely:
+        visszajelzes = []
+        if atadas["csoportok"]:
+            visszajelzes.append(Uzenet("ok", (
+                f"{atadas['csoportok']} rakománycsoport "
+                + ("került a 📦 Rakomány fülre a korábbiak helyére" if atadas["csere"] else "adódott hozzá a 📦 Rakomány fülhöz")
+                + "; a viszonylat, a szolgáltatás és a pénznem a 💶 Fuvardíj, a hivatkozás a ✅ Visszaigazolás fülre került.")))
+        if atadas["kihagyott"]:
+            visszajelzes.append(Uzenet("hiba", f"{atadas['kihagyott']} tétel hiányzó alapadat miatt nem került át."))
+        if atadas["megerositetlen"]:
+            visszajelzes.append(Uzenet("figyelmeztetes", f"{atadas['megerositetlen']} kézzel módosított mező nem "
+                                                         "változott, mert a felülírást nem erősítette meg."))
+        uzenetek_megjelenitese(visszajelzes)
+
+        st.markdown("##### Eredmény-összefoglaló")
+        km_mod_ = ss.get("fd_dijalap") == DIJALAP_KM
+        if km_eredmeny:
+            szolg_ertek, szolg_al = km_eredmeny.szolgaltatas, f"{km_eredmeny.km_kerekitett} km számítási távolság"
+        elif km_mod_:
+            szolg_ertek = "Automatikus" if ss.get("fd_szolg") == fp.SZOLG_AUTO else ss.get("fd_szolg") or "–"
+            szolg_al = "km-alapú díj"
+        else:
+            szolg_ertek, szolg_al = "LDM-alapú", "díj / LDM"
+        st.markdown(
+            '<div class="kartya-racs">'
+            + kartya("Fizikai LDM", szam(terv.fizikai_ldm) if terv else "–", "rakodási terv szerint")
+            + kartya("Elszámolási LDM", szam(terv.elszamolas.elszamolasi_ldm) if terv else "–",
+                     "MAX(fizikai, tömegalapú)", "zold" if terv else "")
+            + kartya("Elhelyezhetőség", ("igen" if terv.berakhato else "nem / nem igazolható") if terv else "–",
+                     f"{terv.darab} db, {szam(terv.ossz_suly_kg, 0)} kg" if terv else "",
+                     ("zold" if terv.berakhato else "narancs") if terv else "")
+            + kartya("Távolság", f"{szam(ss.get('fd_km') or 0, 0)} km" if (ss.get("fd_km") or 0) > 0 else "–",
+                     ss.get("fd_km_forras") or "", "" if (ss.get("fd_km") or 0) > 0 else "narancs")
+            + kartya("Szolgáltatás", szolg_ertek, szolg_al)
+            + kartya("Beszerzési díj", penz(dij.beszerzesi_koltseg, dij.penznem) if dij else "–", "alapdíj + felárak", "sotet")
+            + kartya("Ajánlott ár", penz(dij.ajanlott_ar, dij.penznem) if dij else "–", "nettó, ÁFA nélkül",
+                     "zold" if dij else "narancs")
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+
+        hianyok: list[Uzenet] = []
+        if not terv:
+            hianyok.append(Uzenet("hiba", "Nincs érvényes rakomány – ellenőrizze a 📦 Rakomány fület."))
+        else:
+            hianyok += [u for u in terv.uzenetek if u.szint == "hiba"]
+        if km_mod_ and (ss.get("fd_km") or 0) <= 0:
+            if ss.get("fd_km_hiba"):
+                hianyok.append(Uzenet("figyelmeztetes", f"A távolság-lekérés nem sikerült: {ss.fd_km_hiba}"))
+            else:
+                hianyok.append(Uzenet("figyelmeztetes", "A távolság hiányzik – adja meg a 💶 Fuvardíj fülön "
+                                                        "(nincs Google Maps-kulcs, vagy hiányzik a felrakó/lerakó)."))
+        if not dij:
+            ok = km_hiba if km_mod_ and km_hiba else "hiányzó adat"
+            hianyok.append(Uzenet("figyelmeztetes", f"A díj nem számolható: {ok}"))
+        uzenetek_megjelenitese(hianyok)
+        if km_mod_ and (ss.get("fd_km") or 0) <= 0 and atadas.get("maps_link"):
+            st.markdown(f'<div class="mini"><a href="{html.escape(atadas["maps_link"])}" target="_blank">'
+                        "Útvonal megnyitása a Google Maps-ben ↗</a></div>", unsafe_allow_html=True)
+
+        tajekoztato = []
+        if ss.get("ai_celar"):
+            tajekoztato.append(Uzenet("info", f"Az ügyfél célára: {ss.ai_celar}"
+                                      + (f" – a kalkulált ajánlott ár: {penz(dij.ajanlott_ar, dij.penznem)}." if dij else ".")
+                                      + " Az összevetés tájékoztató, a díjat nem módosítja."))
+        if ss.get("ai_f_datum") or ss.get("ai_l_datum"):
+            tajekoztato.append(Uzenet("info", f"Felrakás: {ss.get('ai_f_datum') or '–'} · lerakás: "
+                                              f"{ss.get('ai_l_datum') or '–'}"))
+        uzenetek_megjelenitese(tajekoztato)
