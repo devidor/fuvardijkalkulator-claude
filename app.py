@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import os
+import time
 from dataclasses import astuple
 from datetime import date, datetime
 
@@ -14,11 +15,14 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+import ajanlat_folyamat as af
 import distance as tav
 import email_extraction as ee
 import email_mapping as em
 import country_detect as cd
 import freight_pricing as fp
+import gmail_client as gc
+import gmail_oauth as go
 import postal_lookup as irszk
 import rate_tables as rt
 from billing_config import ALAP_KEREKITES, ALAP_KG_PER_LDM, KEREKITESI_SZABALYOK, ElszamolasiKonfig
@@ -366,7 +370,8 @@ def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> None:
 
     ss_["ai_tetel_indexek"] = indexek
     ss_["ai_eredmeny"] = eredmeny
-    ss_.pop("ai_atadas", None)
+    for kulcs in ("ai_atadas", "ai_folyamat", "ai_folyamat_akadaly", "ai_ajanlat_szoveg"):
+        ss_.pop(kulcs, None)
 
 
 def ai_adatlap() -> em.Adatlap:
@@ -416,8 +421,11 @@ def ai_kitoltesi_terv() -> em.KitoltesiTerv:
     )
 
 
-def atad_a_kalkulatornak() -> None:
-    """A kitöltési terv végrehajtása: Rakomány, oldalsáv, Visszaigazolás és Fuvardíj egyszerre."""
+def atad_a_kalkulatornak(km_lekeressel: bool = True) -> None:
+    """A kitöltési terv végrehajtása: Rakomány, oldalsáv, Visszaigazolás és Fuvardíj egyszerre.
+
+    `km_lekeressel=False`: a távolságot a hívó (az automatikus feldolgozás) számolja, párhuzamosan.
+    """
     ss_ = st.session_state
     terv_ = ai_kitoltesi_terv()
     felulir = bool(ss_.get("ai_felulir"))
@@ -446,7 +454,7 @@ def atad_a_kalkulatornak() -> None:
         ss_.pop(kulcs, None)
     honnan = tav.cim_szoveg(ss_.fd_f_orszag, ss_.get("fd_f_irsz") or "", ss_.get("fd_f_telepules") or "")
     hova = tav.cim_szoveg(ss_.fd_l_orszag, ss_.get("fd_l_irsz") or "", ss_.get("fd_l_telepules") or "")
-    if terv_.km_lekeres:
+    if terv_.km_lekeres and km_lekeressel:
         km_lekerese(honnan, hova, tav.google_kulcs())
 
     # Mit írt be az AI – a következő átadás ehhez méri a kézi módosítást.
@@ -660,6 +668,318 @@ def pakolo(tetelek, hossz_cm, szelesseg_cm, idokorlat_s):
 
 
 # ---------------------------------------------------------------------------
+# Kalkulátor-állapot → számítási bemenet (a Rakomány fül és az automatikus feldolgozás közös kódja)
+# ---------------------------------------------------------------------------
+
+
+def csoport_allapotbol(gid: int, sorszam: int) -> RakomanyCsoport:
+    """Egy rakománycsoport a session state mezőiből (validálás nélkül)."""
+    s_ = st.session_state
+    darab = int(s_[k("darab", gid)])
+    if s_[k("suly_mod", gid)] == SULY_EGYSEG:
+        suly = float(s_[k("suly", gid)])
+    else:
+        suly = float(s_[k("ossz_suly", gid)]) / darab
+    szint = SZINT_OPCIOK[s_[k("szint_opcio", gid)]]
+    if szint is None:
+        szint = int(s_[k("szint_egyedi", gid)])
+    raterheles = float(s_[k("raterheles", gid)]) if szint > 1 and s_[k("raterheles_ismert", gid)] else None
+    szabvanyos = s_[k("mod", gid)] == MOD_SZABVANYOS
+    return RakomanyCsoport(
+        nev=str(s_[k("nev", gid)]).strip() or f"{sorszam}. csoport",
+        hossz_cm=float(s_[k("hossz", gid)]),
+        szelesseg_cm=float(s_[k("szel", gid)]),
+        magassag_cm=float(s_[k("mag", gid)]),
+        darab=darab,
+        suly_kg=suly,
+        max_szint=szint,
+        forgathato=bool(s_[k("forgathato", gid)]),
+        valtakozo_tajolas=bool(s_[k("valtakozo", gid)]) and szint > 1,
+        raterheles_kg=raterheles,
+        tipus=s_[k("tipus", gid)] if szabvanyos else "Egyedi rakomány",
+        raklap_meret_cm=RAKLAP_TIPUSOK.get(s_[k("tipus", gid)]) if szabvanyos else None,
+    )
+
+
+def potkocsi_allapotbol() -> Potkocsi:
+    s_ = st.session_state
+    return Potkocsi(
+        tipus=s_.pk_tipus,
+        hossz_cm=float(s_.pk_hossz),
+        szelesseg_cm=float(s_.pk_szel),
+        magassag_cm=float(s_.pk_mag),
+        teherbiras_kg=float(s_.pk_teherbiras),
+        szabad_hossz_cm=float(s_.pk_szabad_hossz) if s_.pk_szabad else None,
+        szabad_szelesseg_cm=float(s_.pk_szabad_szel) if s_.pk_szabad else None,
+        szabad_magassag_cm=float(s_.pk_szabad_mag) if s_.pk_szabad else None,
+    )
+
+
+def dij_beallitasok_allapotbol() -> af.DijBeallitasok:
+    """A Fuvardíj fül aktuális díjparaméterei (ugyanazok a kulcsok és alapértékek, mint a fülön)."""
+    s_ = st.session_state
+    p = s_.get("penznem", "EUR")
+    arazas = s_.get("arazas", ARAZAS_HASZONKULCS)
+    ldm_alap = {LDM_ALAP_FIZIKAI: af.LDM_FIZIKAI, LDM_ALAP_ELMELETI: af.LDM_ELMELETI}.get(
+        s_.get("ldm_alap"), af.LDM_ELSZAMOLASI)
+    csoport = int(s_.get("fd_csoport", -1))
+    return af.DijBeallitasok(
+        km_alapu=s_.get("fd_dijalap", DIJALAP_KM) == DIJALAP_KM,
+        penznem=p,
+        arfolyam=float(s_.get("arfolyam") or 400.0),
+        eur_per_km=float(s_.get("fd_eur_per_km") or 0.0),
+        szolgaltatas=s_.get("fd_szolg", fp.SZOLG_AUTO),
+        ltl_csoport=None if csoport < 0 else csoport,
+        alvallalkozoi_dij_eur=float(s_.get("fd_alvallalkozo") or 0.0),
+        dij_per_ldm=float(s_.get(f"dij_per_ldm_{p}", 450.0 if p == "EUR" else 180000.0)),
+        ldm_alap=ldm_alap,
+        minimum_dij=float(s_.get(f"minimum_{p}") or 0.0),
+        utdij=float(s_.get(f"utdij_{p}") or 0.0),
+        uzemanyag_pct=float(s_.get("uzemanyag_pct") or 0.0),
+        varakozas_ora=float(s_.get("varakozas_ora") or 0.0),
+        varakozas_oradij=float(s_.get(f"varakozas_oradij_{p}") or 0.0),
+        egyeb_felar=float(s_.get(f"egyeb_{p}") or 0.0),
+        arazas_mod=ARAZAS_MOD.get(arazas, "haszonkulcs"),
+        szazalek=float(s_.get(f"szazalek_{arazas}", 15.0)),
+        fix_profit=float(s_.get(f"fix_profit_{p}") or 0.0),
+    )
+
+
+def hely_cimke(elotag: str) -> str:
+    s_ = st.session_state
+    orszag = str(s_.get(f"fd_{elotag}_orszag") or "")
+    hely = (s_.get(f"fd_{elotag}_telepules") or "").strip() or (s_.get(f"fd_{elotag}_irsz") or "").strip()
+    return f"{hely} ({orszag})" if hely else orszag
+
+
+def szamitas_futtatasa(ismert_km: float | None = None) -> None:
+    """3–5. lépés a kalkulátor jelenlegi állapotából: párhuzamos rakomány- és távolságszámítás,
+    majd díj és ajánlattervezet. A szálak csak másolt bemenetet kapnak; az eredményt itt, a fő
+    folyamatban írjuk vissza a session state-be."""
+    s_ = st.session_state
+    pk_ = potkocsi_allapotbol()
+    csoportok_ = []
+    for sorszam, gid in enumerate(list(s_.csoport_idk), start=1):
+        cs_ = csoport_allapotbol(gid, sorszam)
+        if not validal_csoport(cs_):
+            csoportok_.append(cs_)
+    cfg_ = ElszamolasiKonfig(kg_per_ldm=float(s_.kg_per_ldm), kerekites=s_.kerekites)
+    honnan = tav.cim_szoveg(s_.fd_f_orszag, s_.get("fd_f_irsz") or "", s_.get("fd_f_telepules") or "")
+    hova = tav.cim_szoveg(s_.fd_l_orszag, s_.get("fd_l_irsz") or "", s_.get("fd_l_telepules") or "")
+    kulonleges = tuple(x.strip() for x in (s_.get("ai_kulonleges") or "").split(";") if x.strip())
+    adatok = af.AjanlatAdatok(
+        honnan=hely_cimke("f"), hova=hely_cimke("l"), hivatkozas=s_.get("hivatkozas") or s_.get("ai_hivatkozas") or "",
+        kapcsolattarto=s_.get("ai_kapcs_nev") or "", felrakas_datum=s_.get("ai_f_datum") or "",
+        lerakas_datum=s_.get("ai_l_datum") or "", arunev=s_.get("ai_arunev") or "", potkocsi=str(s_.pk_tipus),
+        kulonleges=kulonleges,
+    )
+    eredmeny = af.folyamat(
+        csoportok_, pk_, cfg_, float(s_.idokorlat), honnan, hova, s_.fd_f_orszag, s_.fd_l_orszag,
+        tav.google_kulcs(), dij_beallitasok_allapotbol(), adatok, tavolsag_fv=tav.google_tavolsag,
+        ismert_km=ismert_km,
+    )
+    r = eredmeny.resz
+    if r.km is not None:
+        s_.fd_km = float(round(r.km))
+        s_.fd_km_forras = r.km_forras
+        s_.pop("fd_km_hiba", None)
+    elif tav.google_kulcs() and r.km_hiba:
+        s_.fd_km_hiba = r.km_hiba
+    if isinstance(s_.get("ai_forras"), dict):
+        s_["ai_forras"]["fd_km"] = s_.get("fd_km")
+    s_["ai_folyamat"] = eredmeny
+    s_["ai_ajanlat_szoveg"] = eredmeny.ajanlat
+
+
+def szamitas_es_ajanlat() -> None:
+    """A jóváhagyott adatlapból: 1–2. kitöltés (Rakomány + Fuvardíj fül), majd 3–5. számítás és ajánlat."""
+    s_ = st.session_state
+    s_.pop("ai_folyamat", None)
+    akadalyok = af.adatlap_akadalyok(ai_adatlap())
+    if akadalyok:
+        s_["ai_folyamat_akadaly"] = akadalyok
+        return
+    s_.pop("ai_folyamat_akadaly", None)
+    atad_a_kalkulatornak(km_lekeressel=False)  # a távolság a párhuzamos számításban készül
+    szamitas_futtatasa()
+
+
+def ajanlat_frissitese() -> None:
+    """Újraszámolás a kalkulátor jelenlegi értékeivel (a már megadott km-rel, új Google-hívás nélkül)."""
+    km = float(st.session_state.get("fd_km") or 0)
+    szamitas_futtatasa(ismert_km=km if km > 0 else None)
+
+
+# ---------------------------------------------------------------------------
+# Gmail-integráció (csak olvasás). A token kizárólag az adott munkamenet memóriájában van.
+# ---------------------------------------------------------------------------
+
+BEMENET_KEZI = "✍️ Kézi beillesztés"
+BEMENET_GMAIL = "📬 Gmail-fiókból"
+GMAIL_KULCSOK = ("gmail_token", "gmail_cim", "gmail_levelek", "gmail_valasztott", "gmail_auth", "gmail_level")
+
+
+def gmail_konfig() -> go.OAuthKonfig | None:
+    """A Streamlit Secrets `[gmail]` szakasza (client_id, client_secret, redirect_uri)."""
+    try:
+        return go.konfig_betoltese(st.secrets.get("gmail"))
+    except Exception:
+        return None
+
+
+@st.cache_resource(show_spinner=False)
+def gmail_fuggo_tar() -> go.FuggoKeresTar:
+    """Folyamatszintű tár: csak az elindított hitelesítések state → PKCE-ellenőrző párjai (tokent nem tárol)."""
+    return go.FuggoKeresTar()
+
+
+def gmail_uzenet(szint: str, szoveg: str) -> None:
+    st.session_state["gmail_uzenet"] = (szint, szoveg)
+
+
+def gmail_kapcsolat_bontasa(uzenet: str | None = None, visszavon: bool = False) -> None:
+    s_ = st.session_state
+    token = s_.get("gmail_token")
+    if visszavon and token:
+        go.visszavonas(token)
+    for kulcs in GMAIL_KULCSOK:
+        s_.pop(kulcs, None)
+    if uzenet:
+        gmail_uzenet("figyelmeztetes", uzenet)
+
+
+def gmail_levalasztas() -> None:
+    gmail_kapcsolat_bontasa(visszavon=True)
+    gmail_uzenet("info", "A Gmail-fiók leválasztva, a hozzáférést visszavontuk.")
+
+
+def gmail_visszateres_kezelese() -> None:
+    """A Google visszairányítása (?code=…&state=… vagy ?error=…): state-ellenőrzés és tokencsere."""
+    qp = st.query_params
+    if not any(p in qp for p in ("code", "state", "error")):
+        return
+    kod, state, hiba = qp.get("code", ""), qp.get("state", ""), qp.get("error", "")
+    st.query_params.clear()  # a kód ne maradjon a címsorban / előzményekben
+    s_ = st.session_state
+    s_["ai_bemenet_mod"] = BEMENET_GMAIL
+    if hiba:
+        try:
+            gmail_fuggo_tar().felhasznal(state)
+        except go.OAuthHiba:
+            pass
+        gmail_uzenet("hiba", go.visszateresi_hiba(hiba))
+        return
+    konfig = gmail_konfig()
+    if not konfig:
+        gmail_uzenet("hiba", "A Gmail-integráció nincs beállítva a Streamlit Secretsben ([gmail] szakasz).")
+        return
+    try:
+        verifier = gmail_fuggo_tar().felhasznal(state)
+        token = go.kod_csere(konfig, kod, verifier)
+    except go.OAuthHiba as exc:
+        gmail_uzenet("hiba", f"A Gmail-csatlakoztatás nem sikerült: {exc}")
+        return
+    for kulcs in GMAIL_KULCSOK:
+        s_.pop(kulcs, None)
+    s_["gmail_token"] = token
+    try:
+        s_["gmail_cim"] = gc.profil_cim(token.access_token)
+    except gc.GmailHiba:
+        s_["gmail_cim"] = ""
+    gmail_uzenet("ok", "Gmail-fiók csatlakoztatva (csak olvasási jogosultsággal).")
+
+
+def gmail_hozzaferes() -> str | None:
+    """Érvényes hozzáférési token; lejárt tokent frissít, sikertelen frissítésnél leválaszt."""
+    s_ = st.session_state
+    token: go.Token | None = s_.get("gmail_token")
+    if not token:
+        return None
+    if token.lejart():
+        konfig = gmail_konfig()
+        if not konfig:
+            gmail_kapcsolat_bontasa("A Gmail-integráció beállítása hiányzik – csatlakoztassa újra a fiókot.")
+            return None
+        try:
+            token = go.frissites(konfig, token)
+        except go.OAuthHiba as exc:
+            gmail_kapcsolat_bontasa(str(exc))
+            return None
+        s_["gmail_token"] = token
+    return token.access_token
+
+
+def gmail_hiba_kezelese(exc: gc.GmailHiba) -> None:
+    if exc.ujrahitelesites:
+        gmail_kapcsolat_bontasa(str(exc))
+    else:
+        gmail_uzenet("hiba", str(exc))
+
+
+def gmail_auth_url(konfig: go.OAuthKonfig) -> str:
+    """Munkamenetenként egy, legfeljebb ~9 percig újrahasznált engedélyezési link (nem minden újrafutásnál új state)."""
+    s_ = st.session_state
+    adat = s_.get("gmail_auth")
+    if not adat or time.time() - adat[1] > go.STATE_ERVENYES_S - 60:
+        state, verifier = gmail_fuggo_tar().uj()
+        adat = (go.engedelyezesi_url(konfig, state, verifier), time.time())
+        s_["gmail_auth"] = adat
+    return adat[0]
+
+
+def gmail_levelek_lekerese() -> None:
+    s_ = st.session_state
+    token = gmail_hozzaferes()
+    if not token:
+        return
+    try:
+        levelek = gc.utolso_levelek(token, gc.LEVELEK_SZAMA)
+    except gc.GmailHiba as exc:
+        gmail_hiba_kezelese(exc)
+        return
+    s_["gmail_levelek"] = levelek
+    fuvar = [lv.id for lv in levelek if lv.fuvar_keres]
+    s_["gmail_valasztott"] = fuvar[0] if fuvar else (levelek[0].id if levelek else None)
+
+
+def gmail_feldolgozas() -> None:
+    """A kiválasztott levél: lekérés → AI-kinyerés → ellenőrzés → (megfelelő adatoknál) automatikus
+    kitöltés, párhuzamos számítás, díj és ajánlat."""
+    s_ = st.session_state
+    level_id = s_.get("gmail_valasztott")
+    token = gmail_hozzaferes()
+    if not token or not level_id:
+        return
+    try:
+        level = gc.level_lekerese(token, level_id)
+    except gc.GmailHiba as exc:
+        gmail_hiba_kezelese(exc)
+        return
+    szoveg = gc.ai_bemenet(level)
+    s_["gmail_level"] = {"felado": level.felado, "targy": level.targy, "datum": level.datum,
+                         "mellekletek": level.mellekletek, "szoveg": szoveg}
+    if not level.szoveg.strip():
+        gmail_uzenet("hiba", "A levélnek nincs feldolgozható szöveges tartalma (pl. csak melléklet).")
+        return
+    try:
+        eredmeny = ee.fuvarigeny_kinyerese(szoveg)  # csak a kiválasztott levél tárgya és szövege
+    except ee.KinyerasiHiba as exc:
+        s_.pop("ai_eredmeny", None)
+        gmail_uzenet("hiba", str(exc))
+        return
+    ai_eredmeny_betoltese(eredmeny)
+    akadalyok = af.automatikus_akadalyok(eredmeny.adat)
+    if akadalyok:
+        s_["ai_folyamat_akadaly"] = akadalyok
+        return
+    if s_.get("gmail_auto", True):
+        szamitas_es_ajanlat()
+
+
+gmail_visszateres_kezelese()
+
+
+# ---------------------------------------------------------------------------
 # Fejléc és oldalsáv
 # ---------------------------------------------------------------------------
 
@@ -717,16 +1037,7 @@ with st.sidebar:
     st.caption("Az eredmények tervezési becslések, nem helyettesítik a fuvarozói visszaigazolást.")
 
 ss = st.session_state
-pk = Potkocsi(
-    tipus=ss.pk_tipus,
-    hossz_cm=float(ss.pk_hossz),
-    szelesseg_cm=float(ss.pk_szel),
-    magassag_cm=float(ss.pk_mag),
-    teherbiras_kg=float(ss.pk_teherbiras),
-    szabad_hossz_cm=float(ss.pk_szabad_hossz) if ss.pk_szabad else None,
-    szabad_szelesseg_cm=float(ss.pk_szabad_szel) if ss.pk_szabad else None,
-    szabad_magassag_cm=float(ss.pk_szabad_mag) if ss.pk_szabad else None,
-)
+pk = potkocsi_allapotbol()
 pk_hibak = validal_potkocsi(pk)
 if pk_hibak:
     for h in pk_hibak:
@@ -745,6 +1056,64 @@ tab_ai, tab_rakomany, tab_visszaig, tab_dij, tab_eredmeny, tab_sugo = st.tabs(
 
 ai_osszegzo_hely = None
 
+GMAIL_UZENET_SZINT = {"ok": "ok", "info": "info", "hiba": "hiba", "figyelmeztetes": "figyelmeztetes"}
+
+
+def gmail_felulet() -> None:
+    """Gmail-beolvasás: csatlakoztatás, utolsó 10 levél, felismerés, kiválasztás, feldolgozás, leválasztás."""
+    s_ = st.session_state
+    uzenet = s_.pop("gmail_uzenet", None)
+    if uzenet:
+        st.markdown(uzenet_html(Uzenet(GMAIL_UZENET_SZINT.get(uzenet[0], "info"), uzenet[1])), unsafe_allow_html=True)
+    konfig = gmail_konfig()
+    if not konfig:
+        st.markdown(uzenet_html(Uzenet(
+            "info", "A Gmail-integráció nincs beállítva. A Streamlit Secretsben a [gmail] szakaszban adja meg a "
+                    "client_id, client_secret és redirect_uri értékét.")), unsafe_allow_html=True)
+        return
+    if not s_.get("gmail_token"):
+        st.link_button("🔗 Gmail-fiók csatlakoztatása", gmail_auth_url(konfig), type="primary")
+        st.caption("A Google bejelentkezése új lapon nyílik meg; a hozzájárulás után abban a lapban folytassa. "
+                   "Az alkalmazás csak olvasási jogot kér: levelet nem küld, nem módosít és nem töröl. "
+                   "A kapcsolat csak ebben a böngészőmunkamenetben él – más felhasználó nem fér hozzá.")
+        return
+
+    c1, c2 = st.columns([3, 1], vertical_alignment="center")
+    c1.markdown(f"Csatlakoztatott Gmail-fiók: `{s_.get('gmail_cim') or 'ismeretlen cím'}`")
+    c2.button("Leválasztás", on_click=gmail_levalasztas, width="stretch")
+    s_.setdefault("gmail_auto", True)
+    st.checkbox("Megfelelő adatok esetén automatikus kitöltés, számítás és ajánlat-előkészítés", key="gmail_auto",
+                help="Csak akkor indul el, ha a levélből minden számításhoz szükséges adat egyértelműen kiolvasható. "
+                     "Hiányzó vagy bizonytalan adatnál megáll, és a lenti adatlapon kell kiegészíteni.")
+    st.button(f"📥 Utolsó {gc.LEVELEK_SZAMA} e-mail lekérése", on_click=gmail_levelek_lekerese)
+
+    levelek: list[gc.LevelFej] | None = s_.get("gmail_levelek")
+    if levelek is not None:
+        if not levelek:
+            st.info("A beérkezett levelek között nincs megjeleníthető üzenet.")
+        else:
+            st.dataframe(pd.DataFrame([{
+                "Fuvarajánlat-kérés": "✅ valószínű" if lv.fuvar_keres else "–",
+                "Dátum": lv.datum, "Feladó": lv.felado, "Tárgy": lv.targy,
+                "Felismert jelek": ", ".join(lv.indokok),
+            } for lv in levelek]), hide_index=True, width="stretch")
+            cimkek = {lv.id: f"{'✅ ' if lv.fuvar_keres else ''}{lv.targy or '(nincs tárgy)'} – {lv.felado}"
+                      for lv in levelek}
+            if s_.get("gmail_valasztott") not in cimkek:
+                s_["gmail_valasztott"] = levelek[0].id
+            st.selectbox("Feldolgozandó e-mail", list(cimkek), format_func=cimkek.get, key="gmail_valasztott")
+            st.button("🔍 Fuvaradatok kinyerése a kiválasztott levélből", on_click=gmail_feldolgozas, type="primary")
+
+    level = s_.get("gmail_level")
+    if level:
+        with st.expander(f"Feldolgozott levél: {level['targy'] or '(nincs tárgy)'}"):
+            st.caption(f"Feladó: {level['felado']} · {level['datum']}")
+            if level["mellekletek"]:
+                st.caption("Mellékletek (nem kerültek feldolgozásra): " + ", ".join(level["mellekletek"]))
+            st.caption("Az AI-modulnak átadott tartalom (csak a tárgy és a szöveges törzs):")
+            st.code(level["szoveg"], language=None, wrap_lines=True)
+
+
 with tab_ai:
     st.markdown(AI_UTMUTATO)
 
@@ -756,25 +1125,29 @@ with tab_ai:
             "teszt üzemmódban csak a lenti mintalevelekkel próbálható ki a funkció.",
         )), unsafe_allow_html=True)
 
-    m1, m2 = st.columns([3, 1], vertical_alignment="bottom")
-    minta_cim = m1.selectbox("Minta levél betöltése", [""] + list(MINTAK), key="ai_minta_valasztott")
-    if m2.button("Minta beillesztése", width="stretch") and minta_cim:
-        st.session_state["ai_level_szoveg"] = MINTAK[minta_cim].szoveg
+    forras_mod = st.radio("E-mail forrása", [BEMENET_KEZI, BEMENET_GMAIL], key="ai_bemenet_mod", horizontal=True)
+    if forras_mod == BEMENET_GMAIL:
+        gmail_felulet()
+    else:
+        m1, m2 = st.columns([3, 1], vertical_alignment="bottom")
+        minta_cim = m1.selectbox("Minta levél betöltése", [""] + list(MINTAK), key="ai_minta_valasztott")
+        if m2.button("Minta beillesztése", width="stretch") and minta_cim:
+            st.session_state["ai_level_szoveg"] = MINTAK[minta_cim].szoveg
 
-    st.text_area(
-        "E-mail szövege", key="ai_level_szoveg", height=200,
-        placeholder="Illessze be ide a fuvarigényt tartalmazó e-mail szövegét…",
-    )
+        st.text_area(
+            "E-mail szövege", key="ai_level_szoveg", height=200,
+            placeholder="Illessze be ide a fuvarigényt tartalmazó e-mail szövegét…",
+        )
 
-    if st.button("🔍 Fuvaradatok kinyerése", type="primary"):
-        szoveg = st.session_state.get("ai_level_szoveg", "")
-        try:
-            with st.spinner("Fuvaradatok kinyerése folyamatban…"):
-                eredmeny = ee.fuvarigeny_kinyerese(szoveg)
-            ai_eredmeny_betoltese(eredmeny)
-        except ee.KinyerasiHiba as exc:
-            st.session_state.pop("ai_eredmeny", None)
-            st.error(str(exc))
+        if st.button("🔍 Fuvaradatok kinyerése", type="primary"):
+            szoveg = st.session_state.get("ai_level_szoveg", "")
+            try:
+                with st.spinner("Fuvaradatok kinyerése folyamatban…"):
+                    eredmeny = ee.fuvarigeny_kinyerese(szoveg)
+                ai_eredmeny_betoltese(eredmeny)
+            except ee.KinyerasiHiba as exc:
+                st.session_state.pop("ai_eredmeny", None)
+                st.error(str(exc))
 
     ai_eredmeny: ee.KinyerasEredmeny | None = st.session_state.get("ai_eredmeny")
     if ai_eredmeny:
@@ -950,7 +1323,19 @@ with tab_ai:
             st.checkbox(f"Felülírhatók a kézzel módosított mezők ({len(kitoltesi_terv.megerosites_kell)} db)",
                         key="ai_felulir")
 
-        st.button("➕ Átadás a FuvarDíj kalkulátornak", on_click=atad_a_kalkulatornak, type="primary", width="stretch")
+        g1, g2 = st.columns(2)
+        g1.button("➕ Átadás a FuvarDíj kalkulátornak", on_click=atad_a_kalkulatornak, width="stretch")
+        g2.button("⚡ Átadás + számítás + ajánlat", on_click=szamitas_es_ajanlat, type="primary", width="stretch",
+                  help="Kitölti a Rakomány és a Fuvardíj fület, párhuzamosan kiszámolja a rakományt és a "
+                       "távolságot, majd a díjat, és előkészíti a fuvarajánlatot.")
+        akadalyok = st.session_state.get("ai_folyamat_akadaly")
+        if akadalyok:
+            uzenetek_megjelenitese(
+                [Uzenet("figyelmeztetes", "Az automatikus kitöltés és számítás nem indult el – a hiányzó vagy "
+                                          "bizonytalan adatokat a program nem helyettesíti. Egészítse ki vagy "
+                                          "erősítse meg őket fent, majd kattintson az „Átadás + számítás + "
+                                          "ajánlat” gombra.")]
+                + [Uzenet("hiba", a) for a in akadalyok])
         ai_osszegzo_hely = st.container()
 
 # ---------------------------------------------------------------------------
@@ -1018,21 +1403,7 @@ def csoport_urlap(gid: int, sorszam: int) -> tuple[RakomanyCsoport | None, st.de
                                 format="%.0f", key=k("raterheles", gid))
                 raterheles = float(ss[k("raterheles", gid)])
 
-        tipus = ss[k("tipus", gid)] if ss[k("mod", gid)] == MOD_SZABVANYOS else "Egyedi rakomány"
-        cs = RakomanyCsoport(
-            nev=ss[k("nev", gid)].strip() or f"{sorszam}. csoport",
-            hossz_cm=float(ss[k("hossz", gid)]),
-            szelesseg_cm=float(ss[k("szel", gid)]),
-            magassag_cm=float(ss[k("mag", gid)]),
-            darab=darab,
-            suly_kg=suly,
-            max_szint=szint,
-            forgathato=bool(ss[k("forgathato", gid)]),
-            valtakozo_tajolas=bool(ss[k("valtakozo", gid)]) and szint > 1,
-            raterheles_kg=raterheles,
-            tipus=tipus,
-            raklap_meret_cm=szabvany,
-        )
+        cs = csoport_allapotbol(gid, sorszam)
         hibak = validal_csoport(cs)
         for h in hibak:
             st.error(h)
@@ -1729,6 +2100,12 @@ with tab_sugo:
    fül viszonylatát és hivatkozását; Google Maps-kulccsal a távolságot is lekéri. Az eredmény-összefoglaló azonnal
    mutatja az LDM-et, a km-t és az ajánlott árat, vagy azt, ami még hiányzik. A díjparamétereket (€/km, szorzó,
    profit, pótdíjak, árfolyam) az átadás soha nem módosítja, és a kézzel átírt mezőket csak megerősítés után írja felül.
+   **Gmail-fiókból** (*E-mail forrása* → *📬 Gmail-fiókból*): *Gmail-fiók csatlakoztatása* (új lapon, csak olvasási
+   jog) → *Utolsó 10 e-mail lekérése* (a valószínű fuvarajánlat-kérések ✅ jelet kapnak) → válassza ki a levelet →
+   *Fuvaradatok kinyerése a kiválasztott levélből*. Ha minden számításhoz szükséges adat egyértelmű, a program
+   automatikusan kitölti a Rakomány és a Fuvardíj fület, párhuzamosan kiszámolja a rakományt és a távolságot, majd
+   a díjat, és előkészíti a fuvarajánlat-tervezetet. Hiányzó vagy bizonytalan adatnál megáll: egészítse ki az
+   adatlapot, és kattintson az *⚡ Átadás + számítás + ajánlat* gombra. Az alkalmazás levelet nem küld.
 1. **Pótkocsi** (oldalsáv): válassza ki a típust (Normál 1360 × 245 × 270 cm, Semi-mega 285 cm, Mega 300 cm
    belmagasság). Ha a rakodótér egy része nem használható, jelölje be *„A szabad rakodótér eltér a névlegestől”*
    opciót, és adja meg a szabad méreteket.
@@ -1905,3 +2282,29 @@ if ai_osszegzo_hely is not None and atadas:
             tajekoztato.append(Uzenet("info", f"Felrakás: {ss.get('ai_f_datum') or '–'} · lerakás: "
                                               f"{ss.get('ai_l_datum') or '–'}"))
         uzenetek_megjelenitese(tajekoztato)
+
+        folyamat_e: af.FolyamatEredmeny | None = ss.get("ai_folyamat")
+        if folyamat_e:
+            st.markdown("##### Automatikus feldolgozás")
+            st.caption(f"A rakomány- és a távolságszámítás párhuzamosan futott "
+                       f"({szam(folyamat_e.resz.idotartam_s, 1)} s); a díj csak mindkettő sikere után készült.")
+            st.dataframe(pd.DataFrame(folyamat_e.lepesek, columns=["Lépés", "Állapot", "Részletek"]),
+                         hide_index=True, width="stretch")
+            elteres = bool(folyamat_e.dij and dij and (dij.penznem != folyamat_e.dij.penznem
+                                                       or abs(dij.ajanlott_ar - folyamat_e.dij.ajanlott_ar) > 0.005))
+            if elteres or (folyamat_e.dij and not dij):
+                uzenetek_megjelenitese([Uzenet("figyelmeztetes", (
+                    "A kalkulátor értékei az ajánlat elkészülte óta változtak"
+                    + (f" (a 💶 Fuvardíj fül most {penz(dij.ajanlott_ar, dij.penznem)}-t mutat)" if dij else "")
+                    + " – frissítse az ajánlatot."))])
+            if folyamat_e.ajanlat:
+                st.markdown("##### Előkészített fuvarajánlat")
+                st.caption("Tervezet – az alkalmazás nem küld e-mailt. Ellenőrizze, szerkessze, majd másolja be "
+                           "a válaszlevelébe.")
+                st.text_area("Fuvarajánlat-tervezet", key="ai_ajanlat_szoveg", height=320,
+                             label_visibility="collapsed")
+                st.download_button("⬇️ Ajánlat letöltése (.txt)",
+                                   data=(ss.get("ai_ajanlat_szoveg") or "").encode("utf-8"),
+                                   file_name="fuvarajanlat.txt", mime="text/plain")
+            st.button("🔄 Ajánlat frissítése a kalkulátor jelenlegi értékeivel", on_click=ajanlat_frissitese,
+                      help="Például miután a 💶 Fuvardíj fülön megadta a távolságot vagy módosította a díjparamétereket.")
