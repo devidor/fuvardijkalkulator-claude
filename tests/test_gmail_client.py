@@ -129,3 +129,19 @@ def test_felismeres(targy, szoveg, vart):
     pont, indokok = gc.fuvar_keres_pontszam(targy, szoveg)
     fej_ = gc.LevelFej("x", "", targy, "", szoveg, pont, indokok)
     assert fej_.fuvar_keres is vart
+
+
+@pytest.mark.parametrize("targy, vart", [
+    ("Fwd: FW: SK-934 01 Levice – PT-2950 Palmela", True),
+    ("Fwd: FW: AT-2320 Schwechat - PT-4470-640 Maia", True),
+    ("HU-8000 Székesfehérvár -> AT-1230 Wien", True),
+    ("D-80331 München / A-1230 Wien", True),
+    ("Számla 2026-11 - fizetési emlékeztető", False),
+    ("Meeting 10-12 - room B-204", False),
+    ("Order AB-1234 - shipped", False),
+    ("Biztonsági értesítés", False),
+])
+def test_orszagkodos_viszonylat_a_targyban(targy, vart):
+    """Továbbított ajánlatkérés: a tárgyban csak „ország-irányítószám hely – ország-irányítószám hely” áll."""
+    pont, indokok = gc.fuvar_keres_pontszam(targy, "")
+    assert gc.LevelFej("x", "", targy, "", "", pont, indokok).fuvar_keres is vart

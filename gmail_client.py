@@ -50,6 +50,10 @@ class LevelFej:
 
     @property
     def fuvar_keres(self) -> bool:
+        # Az országkódos viszonylat (pl. „SK-934 01 Levice – PT-2950 Palmela”) önmagában is erős jel:
+        # a továbbított ajánlatkérések tárgyában gyakran csak ez szerepel.
+        if VISZONYLAT_JEL in self.indokok:
+            return True
         return self.pontszam >= FELISMERESI_KUSZOB and len(self.indokok) >= MIN_JELEK
 
 
@@ -236,7 +240,14 @@ def _ekezet_nelkul(s: str) -> str:
 
 
 # (minta, súly, felirat) – a minták ékezet nélküli kisbetűs szövegre illeszkednek.
+VISZONYLAT_JEL = "viszonylat (ország-irányítószám)"
+# Országkód + irányítószám (SK-934 01, AT-2320, PT-4470-640, D 80331), majd elválasztó (–, -, →, >, „/”),
+# majd még egy országkódos irányítószám.
+_IRSZ = r"\b[a-z]{1,2}\s?-\s?\d{2,5}(?:[ -]\d{2,4})?\b"
+_VISZONYLAT = _IRSZ + r"[^\n]{0,60}?\s(?:-|–|—|->|→|>|/)\s[^\n]{0,20}?" + _IRSZ
+
 _JELEK: tuple[tuple[str, int, str], ...] = (
+    (_VISZONYLAT, 3, VISZONYLAT_JEL),
     (r"ajanlat\w*kere|arajanlat|quotation|request for quote|\brfq\b|angebot\w*|preisanfrage|anfrage", 2, "ajánlatkérés"),
     (r"fuvar\w*|szallit\w*|transport\w*|shipment|spedition|freight|haulage|fracht", 2, "fuvar/szállítás"),
     (r"raklap|paletta|pallet|palette|\bepal\b|\beur-?\s?pal", 2, "raklap"),
