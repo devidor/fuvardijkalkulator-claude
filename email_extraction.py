@@ -259,6 +259,39 @@ def _hivja_a_modellt(szoveg: str, api_kulcs: str, modell: str) -> dict:
     raise KinyerasiHiba("A modell nem adott vissza strukturált adatot.")
 
 
+_LISTA_MEZOK = ("tetelek", "kulonleges_igenyek", "altalanos_megjegyzesek")
+
+
+def _json_szovegbol(ertek):
+    """A modell néha egy beágyazott objektumot/listát JSON-szövegként ad vissza – ezt kibontjuk."""
+    if isinstance(ertek, str) and ertek.strip()[:1] in ("{", "["):
+        try:
+            return json.loads(ertek)
+        except ValueError:
+            return ertek
+    return ertek
+
+
+def valasz_normalizalasa(nyers) -> dict:
+    """Az eszközhívás bemenetének egységesítése a séma szerinti szerkezetre (adatot nem talál ki)."""
+    nyers = _json_szovegbol(nyers)
+    if not isinstance(nyers, dict):
+        raise KinyerasiHiba("A modell válasza nem a várt szerkezetű (nem objektum).")
+    kimenet = {}
+    for kulcs, ertek in nyers.items():
+        ertek = _json_szovegbol(ertek)
+        if kulcs in _LISTA_MEZOK:
+            if ertek is None or ertek == "":
+                ertek = []
+            elif not isinstance(ertek, list):
+                ertek = [ertek]
+            if kulcs == "tetelek":
+                ertek = [_json_szovegbol(t) for t in ertek]
+                ertek = [{k: _json_szovegbol(v) for k, v in t.items()} for t in ertek if isinstance(t, dict)]
+        kimenet[kulcs] = ertek
+    return kimenet
+
+
 def _gyorsitotar_kulcs(szoveg: str, modell: str) -> str:
     return hashlib.sha256(f"{modell}:{szoveg}".encode("utf-8")).hexdigest()
 
@@ -289,16 +322,15 @@ def fuvarigeny_kinyerese(szoveg: str, api_kulcs: Optional[str] = None, modell: s
 
     rovid_szoveg, levagva = _rovidit(szoveg)
     gy_kulcs = _gyorsitotar_kulcs(rovid_szoveg, modell)
-    if gy_kulcs in _GYORSITOTAR:
-        nyers = _GYORSITOTAR[gy_kulcs]
-    else:
-        nyers = _hivja_a_modellt(rovid_szoveg, kulcs, modell)
-        _GYORSITOTAR[gy_kulcs] = nyers
+    nyers = _GYORSITOTAR.get(gy_kulcs)
+    if nyers is None:
+        nyers = valasz_normalizalasa(_hivja_a_modellt(rovid_szoveg, kulcs, modell))
 
     try:
         adat = FuvarIgenyAdat.from_dict(nyers)
     except Exception as exc:
         raise KinyerasiHiba(f"A modell válasza nem dolgozható fel: {exc}") from exc
+    _GYORSITOTAR[gy_kulcs] = nyers  # csak a sikeresen feldolgozott választ jegyezzük meg
 
     if levagva:
         adat.altalanos_megjegyzesek.append(

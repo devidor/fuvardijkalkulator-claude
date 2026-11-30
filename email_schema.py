@@ -46,8 +46,12 @@ class KinyertMezo:
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> "KinyertMezo":
-        if not d:
+        if d is None or d == "" or d == {}:
             return cls.ures()
+        if not isinstance(d, dict):
+            # Séma szerinti objektum helyett puszta érték: átvesszük, de ellenőrzendőként jelöljük.
+            return cls(ertek=d, bizonyossag=Bizonyossag.BIZONYTALAN,
+                       megjegyzes="az AI nem a várt formátumban adta meg – ellenőrizze")
         try:
             bizonyossag = Bizonyossag(d.get("bizonyossag", "hianyzik"))
         except ValueError:
@@ -56,6 +60,26 @@ class KinyertMezo:
         if ertek is None:
             bizonyossag = Bizonyossag.HIANYZIK
         return cls(ertek=ertek, bizonyossag=bizonyossag, megjegyzes=(d.get("megjegyzes") or "").strip())
+
+
+def _szam_mezo(d, egesz: bool = False) -> KinyertMezo:
+    """Számmező: szövegként kapott számot („120”, „1 200,5”) számmá alakít; ha nem szám, hiányzónak
+    jelöli megjegyzéssel – nem találja ki az értéket."""
+    m = KinyertMezo.from_dict(d)
+    if m.ertek is None or isinstance(m.ertek, bool) or isinstance(m.ertek, (int, float)):
+        if isinstance(m.ertek, bool):
+            return KinyertMezo(None, Bizonyossag.HIANYZIK, f"nem számérték: {m.ertek}")
+        return m
+    szoveg = str(m.ertek).replace(" ", "").replace(" ", "").replace(",", ".")
+    try:
+        szam = float(szoveg)
+    except ValueError:
+        return KinyertMezo(None, Bizonyossag.HIANYZIK, f"nem értelmezhető szám: „{m.ertek}” – adja meg kézzel")
+    if egesz:
+        if szam != int(szam):
+            return KinyertMezo(None, Bizonyossag.HIANYZIK, f"nem egész szám: „{m.ertek}” – adja meg kézzel")
+        szam = int(szam)
+    return KinyertMezo(szam, m.bizonyossag, m.megjegyzes)
 
 
 @dataclass
@@ -93,16 +117,16 @@ class RakomanyTetelAdat:
     def from_dict(cls, d: dict) -> "RakomanyTetelAdat":
         return cls(
             nev=KinyertMezo.from_dict(d.get("nev")),
-            darab=KinyertMezo.from_dict(d.get("darab")),
-            hossz_cm=KinyertMezo.from_dict(d.get("hossz_cm")),
-            szelesseg_cm=KinyertMezo.from_dict(d.get("szelesseg_cm")),
-            magassag_cm=KinyertMezo.from_dict(d.get("magassag_cm")),
-            suly_kg=KinyertMezo.from_dict(d.get("suly_kg")),
+            darab=_szam_mezo(d.get("darab"), egesz=True),
+            hossz_cm=_szam_mezo(d.get("hossz_cm")),
+            szelesseg_cm=_szam_mezo(d.get("szelesseg_cm")),
+            magassag_cm=_szam_mezo(d.get("magassag_cm")),
+            suly_kg=_szam_mezo(d.get("suly_kg")),
             halmozhato=KinyertMezo.from_dict(d.get("halmozhato")),
-            halmozasi_szint=KinyertMezo.from_dict(d.get("halmozasi_szint")),
+            halmozasi_szint=_szam_mezo(d.get("halmozasi_szint"), egesz=True),
             raklaptipus=KinyertMezo.from_dict(d.get("raklaptipus")),
             suly_megadas=KinyertMezo.from_dict(d.get("suly_megadas")),
-            ossz_suly_kg=KinyertMezo.from_dict(d.get("ossz_suly_kg")),
+            ossz_suly_kg=_szam_mezo(d.get("ossz_suly_kg")),
             forgathato=KinyertMezo.from_dict(d.get("forgathato")),
         )
 

@@ -228,3 +228,41 @@ def test_megszakadt_vagy_elutasitott_valasz(monkeypatch):
     HamisKliens.stop = "refusal"
     with pytest.raises(ee.KinyerasiHiba, match="elutasította"):
         ee._hivja_a_modellt("levél", "kulcs", ee.MODELL)
+
+
+def test_json_szovegkent_kapott_tetelek_es_puszta_ertekek(monkeypatch):
+    """Élő hiba: „'str' object has no attribute 'get'” – a modell a tétellistát JSON-szövegként adta."""
+    import json as _json
+    tetel = {"nev": {"ertek": "EUR-raklap", "bizonyossag": "biztos"}, "darab": {"ertek": 6, "bizonyossag": "biztos"},
+             "hossz_cm": "120", "halmozhato": False}
+    valasz = {
+        "felrakas_hely": "Levice",  # objektum helyett puszta érték
+        "lerakas_hely": _json.dumps({"ertek": "Palmela", "bizonyossag": "biztos"}),
+        "tetelek": _json.dumps([tetel]),
+        "kulonleges_igenyek": "ADR",
+        "altalanos_megjegyzesek": None,
+    }
+    monkeypatch.setattr(ee, "_hivja_a_modellt", lambda *a: valasz)
+    ee._GYORSITOTAR.clear()
+    adat = ee.fuvarigeny_kinyerese("Levice -> Palmela, élő hiba szövege.", api_kulcs="hamis").adat
+    assert adat.felrakas_hely.ertek == "Levice" and adat.felrakas_hely.bizonyossag.value == "bizonytalan"
+    assert adat.lerakas_hely.ertek == "Palmela" and adat.lerakas_hely.bizonyossag.value == "biztos"
+    [t] = adat.tetelek
+    assert t.darab.ertek == 6 and t.hossz_cm.ertek == 120.0 and t.hossz_cm.bizonyossag.value == "bizonytalan"
+    assert t.halmozhato.ertek is False
+    assert adat.kulonleges_igenyek == ["ADR"] and adat.altalanos_megjegyzesek == []
+
+
+def test_feldolgozhatatlan_valasz_nem_kerul_gyorsitotarba(monkeypatch):
+    hivasok = {"n": 0}
+
+    def hamis(*a):
+        hivasok["n"] += 1
+        return "nem objektum"
+
+    monkeypatch.setattr(ee, "_hivja_a_modellt", hamis)
+    ee._GYORSITOTAR.clear()
+    for _ in range(2):
+        with pytest.raises(ee.KinyerasiHiba):
+            ee.fuvarigeny_kinyerese("Ugyanaz a szöveg.", api_kulcs="hamis")
+    assert hivasok["n"] == 2 and not ee._GYORSITOTAR
