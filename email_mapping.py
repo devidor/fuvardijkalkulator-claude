@@ -296,7 +296,9 @@ def kitoltesi_terv(
         figy.append(Uzenet("figyelmeztetes", f"Különleges igények: {lista}. A kalkulátor ezeket nem árazza, "
                                              "külön egyeztetni kell."))
     if lap.felrako_db > 1 or lap.lerako_db > 1:
-        figy.append(Uzenet("hiba", f"{lap.felrako_db} felrakó- és {lap.lerako_db} lerakóhely: a km-alapú díj "
+        def db(n: int) -> str:
+            return str(n) if n > 0 else "ismeretlen számú"
+        figy.append(Uzenet("hiba", f"{db(lap.felrako_db)} felrakó- és {db(lap.lerako_db)} lerakóhely: a km-alapú díj "
                                    "egyetlen szakasszal számol, ezért csak az első felrakó és az első lerakó "
                                    "került a Fuvardíj fülre."))
     if any(m.allapot == MEGEROSITES for m in mezok):

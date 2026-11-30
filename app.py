@@ -5,7 +5,9 @@ Indítás:  streamlit run app.py
 
 from __future__ import annotations
 
+import functools
 import html
+import logging
 import os
 import time
 from dataclasses import astuple
@@ -15,6 +17,7 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 
+import ai_adat_validacio as av
 import ajanlat_folyamat as af
 import distance as tav
 import email_extraction as ee
@@ -190,6 +193,30 @@ div[data-testid="stTabs"] button p {font-size: 1rem; font-weight: 600;}
 )
 
 # ---------------------------------------------------------------------------
+# Hibatűrés: egy hibás AI-adat ne döntse le az alkalmazást
+# ---------------------------------------------------------------------------
+
+NAPLO = logging.getLogger("fuvar_kalkulator")
+VARATLAN_HIBA = "ai_varatlan_hiba"
+
+
+def hibaturo(fuggveny):
+    """Gomb-visszahívásokhoz: váratlan kivételnél naplóz (adattartalom nélkül), és magyar nyelvű
+    üzenetet mutat a teljes Streamlit-hibaoldal helyett."""
+    @functools.wraps(fuggveny)
+    def burkolo(*args, **kwargs):
+        try:
+            return fuggveny(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001 – szándékosan minden hibát elkapunk
+            NAPLO.exception("Váratlan hiba: %s", fuggveny.__name__)
+            st.session_state[VARATLAN_HIBA] = (
+                f"Váratlan hiba történt a feldolgozás közben ({type(exc).__name__}). Az automatikus "
+                "kitöltés és számítás leállt; az alkalmazás tovább használható. Ellenőrizze az adatlapot, "
+                "és a hibás vagy hiányzó adatokat adja meg kézzel.")
+    return burkolo
+
+
+# ---------------------------------------------------------------------------
 # Formázás
 # ---------------------------------------------------------------------------
 
@@ -297,14 +324,19 @@ AI_FUVAR_KULCSOK = ("f_hely", "f_orszag", "f_irsz", "f_cim", "f_datum", "l_hely"
 AI_TETEL_EXTRA = ("nev", "halmozhato", "szint", "raklap", "suly_mod", "ossz_suly", "forgathato", "halmozas_ismert")
 
 
-def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> None:
+def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> "ee.KinyerasEredmeny":
     """Az AI (vagy minta) kinyerési eredményét szerkeszthető mezőkbe tölti.
 
+    Előbb a központi validáló (`ai_adat_validacio`) típushelyessé teszi az adatokat; az érvénytelen
+    vagy hiányzó számértékek üres mezőként jelennek meg (nem kapnak 1-es vagy más alapértéket).
     A korábbi tételsorok mezőit törli, hogy ne maradjon vissza érvénytelen adat egy
-    rövidebb új eredmény esetén.
+    rövidebb új eredmény esetén. A validált eredményt adja vissza.
     """
-    adat = eredmeny.adat
+    adat, uj_hibak = av.validal(eredmeny.adat)  # idempotens – bármely forrásból érkezik az eredmény
+    adathibak = list(getattr(eredmeny, "adathibak", None) or []) + uj_hibak
+    eredmeny = ee.KinyerasEredmeny(adat, eredmeny.mod, eredmeny.forras, adathibak)
     ss_ = st.session_state
+    ss_["ai_adathibak"] = adathibak
     for mezo in AI_FUVAR_KULCSOK:
         ss_.pop(f"ai_{mezo}", None)
 
@@ -336,8 +368,9 @@ def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> None:
     potkocsi = szoveg(adat.potkocsi_tipus).lower()
     ss_["ai_potkocsi"] = potkocsi if potkocsi in AI_POTKOCSI else ""
     ss_["ai_kulonleges"] = "; ".join(adat.kulonleges_igenyek)
-    ss_["ai_f_db"] = max(1, int(adat.felrako_helyek_szama.ertek)) if adat.felrako_helyek_szama.ismert else 1
-    ss_["ai_l_db"] = max(1, int(adat.lerako_helyek_szama.ertek)) if adat.lerako_helyek_szama.ismert else 1
+    # Validált egész szám (1–20) vagy None (nem ismert) – nincs önkényes 1-es alapérték.
+    ss_["ai_f_db"] = adat.felrako_helyek_szama.ertek if adat.felrako_helyek_szama.ismert else None
+    ss_["ai_l_db"] = adat.lerako_helyek_szama.ertek if adat.lerako_helyek_szama.ismert else None
     ss_["ai_celar"] = szoveg(adat.ugyfel_celar)
 
     for i in range(len(ss_.get("ai_tetel_indexek", []))):
@@ -348,23 +381,30 @@ def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> None:
     for i in indexek:
         tetel = adat.tetelek[i]
         ss_[ai_t_kulcs(i, "nev")] = tetel.nev.ertek or f"AI tétel {i + 1}"
-        ss_[ai_t_kulcs(i, "darab")] = int(tetel.darab.ertek) if tetel.darab.ismert else 1
-        ss_[ai_t_kulcs(i, "hossz_cm")] = float(tetel.hossz_cm.ertek) if tetel.hossz_cm.ismert else 1.0
-        ss_[ai_t_kulcs(i, "szelesseg_cm")] = float(tetel.szelesseg_cm.ertek) if tetel.szelesseg_cm.ismert else 1.0
-        ss_[ai_t_kulcs(i, "magassag_cm")] = float(tetel.magassag_cm.ertek) if tetel.magassag_cm.ismert else 1.0
-        ss_[ai_t_kulcs(i, "suly_kg")] = float(tetel.suly_kg.ertek) if tetel.suly_kg.ismert else 1.0
+        # A validált számok típushelyesek; ami hiányzik vagy érvénytelen, az üres mező (None) marad.
+        ss_[ai_t_kulcs(i, "darab")] = tetel.darab.ertek if tetel.darab.ismert else None
+        for mezo in ("hossz_cm", "szelesseg_cm", "magassag_cm", "suly_kg"):
+            m = getattr(tetel, mezo)
+            ss_[ai_t_kulcs(i, mezo)] = float(m.ertek) if m.ismert else None
         ossz = tetel.ossz_suly_kg.ismert and tetel.suly_megadas.ertek == "ossz"
         ss_[ai_t_kulcs(i, "suly_mod")] = "ossz" if ossz else "egyseg"
-        ss_[ai_t_kulcs(i, "ossz_suly")] = float(tetel.ossz_suly_kg.ertek) if tetel.ossz_suly_kg.ismert else (
-            ss_[ai_t_kulcs(i, "suly_kg")] * ss_[ai_t_kulcs(i, "darab")])
+        if tetel.ossz_suly_kg.ismert:
+            ss_[ai_t_kulcs(i, "ossz_suly")] = float(tetel.ossz_suly_kg.ertek)
+        elif tetel.suly_kg.ismert and tetel.darab.ismert:
+            ss_[ai_t_kulcs(i, "ossz_suly")] = float(tetel.suly_kg.ertek) * tetel.darab.ertek
+        else:
+            ss_[ai_t_kulcs(i, "ossz_suly")] = None
         raklap = str(tetel.raklaptipus.ertek or "").strip()
         ss_[ai_t_kulcs(i, "raklap")] = raklap if raklap in AI_RAKLAP else "egyedi"
         ss_[ai_t_kulcs(i, "forgathato")] = ("igen" if tetel.forgathato.ertek else "nem") if tetel.forgathato.ismert else ""
         if tetel.halmozasi_szint.ismert:
-            szint = max(1, min(20, int(tetel.halmozasi_szint.ertek)))
+            szint = tetel.halmozasi_szint.ertek  # validált egész, 1–20
         else:
-            szint = 1  # ismeretlen vagy „nem halmozható” → óvatos alapértelmezés, a figyelmeztetés jelzi
-        ss_[ai_t_kulcs(i, "halmozas_ismert")] = tetel.halmozasi_szint.ismert or tetel.halmozhato.ismert
+            szint = 1  # nem halmozható, vagy ismeretlen – utóbbit a „halmozas_ismert” jelzi és megállítja
+        # Ismert, ha a szint adott, vagy a levél kifejezetten „nem halmozható”-t mond. „Halmozható”, de
+        # szint nélkül: nem ismert (nem tekintjük önkényesen 1 szintnek).
+        ss_[ai_t_kulcs(i, "halmozas_ismert")] = tetel.halmozasi_szint.ismert or (
+            tetel.halmozhato.ismert and tetel.halmozhato.ertek is False)
         ss_[ai_t_kulcs(i, "halmozhato")] = szint > 1
         ss_[ai_t_kulcs(i, "szint")] = szint
 
@@ -372,6 +412,7 @@ def ai_eredmeny_betoltese(eredmeny: "ee.KinyerasEredmeny") -> None:
     ss_["ai_eredmeny"] = eredmeny
     for kulcs in ("ai_atadas", "ai_folyamat", "ai_folyamat_akadaly", "ai_ajanlat_szoveg"):
         ss_.pop(kulcs, None)
+    return eredmeny
 
 
 def ai_adatlap() -> em.Adatlap:
@@ -402,7 +443,7 @@ def ai_adatlap() -> em.Adatlap:
         f_datum=ss_.get("ai_f_datum", ""), l_hely=ss_.get("ai_l_hely", ""), l_orszag=ss_.get("ai_l_orszag", ""),
         l_irsz=ss_.get("ai_l_irsz", ""), l_datum=ss_.get("ai_l_datum", ""), hivatkozas=ss_.get("ai_hivatkozas", ""),
         szolgaltatas=ss_.get("ai_szolg", ""), penznem=ss_.get("ai_penznem", ""), potkocsi=ss_.get("ai_potkocsi", ""),
-        felrako_db=int(ss_.get("ai_f_db") or 1), lerako_db=int(ss_.get("ai_l_db") or 1),
+        felrako_db=int(ss_.get("ai_f_db") or 0), lerako_db=int(ss_.get("ai_l_db") or 0),
         kulonleges=[x.strip() for x in (ss_.get("ai_kulonleges") or "").split(";") if x.strip()],
         celar=ss_.get("ai_celar", ""), tetelek=tetelek,
     )
@@ -791,6 +832,7 @@ def szamitas_futtatasa(ismert_km: float | None = None) -> None:
     s_["ai_ajanlat_szoveg"] = eredmeny.ajanlat
 
 
+@hibaturo
 def szamitas_es_ajanlat() -> None:
     """A jóváhagyott adatlapból: 1–2. kitöltés (Rakomány + Fuvardíj fül), majd 3–5. számítás és ajánlat."""
     s_ = st.session_state
@@ -804,6 +846,7 @@ def szamitas_es_ajanlat() -> None:
     szamitas_futtatasa()
 
 
+@hibaturo
 def ajanlat_frissitese() -> None:
     """Újraszámolás a kalkulátor jelenlegi értékeivel (a már megadott km-rel, új Google-hívás nélkül)."""
     km = float(st.session_state.get("fd_km") or 0)
@@ -927,6 +970,7 @@ def gmail_auth_url(konfig: go.OAuthKonfig) -> str:
     return adat[0]
 
 
+@hibaturo
 def gmail_levelek_lekerese() -> None:
     s_ = st.session_state
     token = gmail_hozzaferes()
@@ -942,6 +986,7 @@ def gmail_levelek_lekerese() -> None:
     s_["gmail_valasztott"] = fuvar[0] if fuvar else (levelek[0].id if levelek else None)
 
 
+@hibaturo
 def gmail_feldolgozas() -> None:
     """A kiválasztott levél: lekérés → AI-kinyerés → ellenőrzés → (megfelelő adatoknál) automatikus
     kitöltés, párhuzamos számítás, díj és ajánlat."""
@@ -967,7 +1012,9 @@ def gmail_feldolgozas() -> None:
         s_.pop("ai_eredmeny", None)
         gmail_uzenet("hiba", str(exc))
         return
-    ai_eredmeny_betoltese(eredmeny)
+    eredmeny = ai_eredmeny_betoltese(eredmeny)  # központi validálás + betöltés
+    # Az érvénytelen értékek a validálás után „hiányzó”-k, így a kötelező mezők hibáit ez is elkapja;
+    # a nem kötelező mezők hibái (pl. pénznem) csak az adatlapon jelennek meg, nem állítják le a folyamatot.
     akadalyok = af.automatikus_akadalyok(eredmeny.adat)
     if akadalyok:
         s_["ai_folyamat_akadaly"] = akadalyok
@@ -1116,6 +1163,9 @@ def gmail_felulet() -> None:
 
 with tab_ai:
     st.markdown(AI_UTMUTATO)
+    varatlan = st.session_state.pop(VARATLAN_HIBA, None)
+    if varatlan:
+        st.markdown(uzenet_html(Uzenet("hiba", varatlan)), unsafe_allow_html=True)
 
     kulcs_van = bool(ee.api_kulcs_elerheto())
     if not kulcs_van:
@@ -1148,6 +1198,11 @@ with tab_ai:
             except ee.KinyerasiHiba as exc:
                 st.session_state.pop("ai_eredmeny", None)
                 st.error(str(exc))
+            except Exception as exc:  # noqa: BLE001 – hibás adat ne döntse le az alkalmazást
+                NAPLO.exception("Váratlan hiba a kézi kinyerésben")
+                st.session_state.pop("ai_eredmeny", None)
+                st.error(f"Váratlan hiba történt a feldolgozás közben ({type(exc).__name__}). Ellenőrizze a "
+                         "levél szövegét, vagy adja meg az adatokat kézzel.")
 
     ai_eredmeny: ee.KinyerasEredmeny | None = st.session_state.get("ai_eredmeny")
     if ai_eredmeny:
@@ -1282,8 +1337,10 @@ with tab_ai:
                         ai_mezo_cim("Teljes tömeg (kg)", tetel.ossz_suly_kg)
                         st.number_input("Teljes tömeg (kg)", key=ai_t_kulcs(i, "ossz_suly"), min_value=0.1, step=10.0,
                                         format="%.1f", label_visibility="collapsed")
-                        db = int(st.session_state.get(ai_t_kulcs(i, "darab")) or 1)
-                        st.caption(f"Egységenként: {szam(float(st.session_state[ai_t_kulcs(i, 'ossz_suly')]) / db, 1)} kg")
+                        db = st.session_state.get(ai_t_kulcs(i, "darab"))
+                        ossz_suly = st.session_state.get(ai_t_kulcs(i, "ossz_suly"))
+                        if db and ossz_suly:
+                            st.caption(f"Egységenként: {szam(float(ossz_suly) / int(db), 1)} kg")
                     else:
                         ai_mezo_cim("Tömeg/db (kg)", tetel.suly_kg)
                         st.number_input("Tömeg/db (kg)", key=ai_t_kulcs(i, "suly_kg"), min_value=0.1, step=1.0,
@@ -1304,7 +1361,9 @@ with tab_ai:
                                  key=ai_t_kulcs(i, "forgathato"), label_visibility="collapsed")
 
         hianyzik, bizonytalan = hianyzo_es_bizonytalan_mezok(adat)
-        uzenetek = [Uzenet("hiba", f"Hiányzó adat: {h}") for h in hianyzik]
+        uzenetek = [Uzenet("hiba", f"Hibás adat – {h}. A mező üresen maradt, adja meg kézzel.")
+                    for h in st.session_state.get("ai_adathibak") or []]
+        uzenetek += [Uzenet("hiba", f"Hiányzó adat: {h}") for h in hianyzik]
         uzenetek += [Uzenet("figyelmeztetes", f"Bizonytalan adat: {b}") for b in bizonytalan]
         uzenetek += [Uzenet("info", m) for m in adat.altalanos_megjegyzesek]
         uzenetek_megjelenitese(uzenetek)
@@ -1324,7 +1383,7 @@ with tab_ai:
                         key="ai_felulir")
 
         g1, g2 = st.columns(2)
-        g1.button("➕ Átadás a FuvarDíj kalkulátornak", on_click=atad_a_kalkulatornak, width="stretch")
+        g1.button("➕ Átadás a FuvarDíj kalkulátornak", on_click=hibaturo(atad_a_kalkulatornak), width="stretch")
         g2.button("⚡ Átadás + számítás + ajánlat", on_click=szamitas_es_ajanlat, type="primary", width="stretch",
                   help="Kitölti a Rakomány és a Fuvardíj fület, párhuzamosan kiszámolja a rakományt és a "
                        "távolságot, majd a díjat, és előkészíti a fuvarajánlatot.")

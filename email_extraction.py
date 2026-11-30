@@ -14,10 +14,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from email_samples import talalt_minta
+import ai_adat_validacio as av
 from email_schema import FuvarIgenyAdat
 
 MODELL = "claude-sonnet-5-5"
@@ -182,6 +183,7 @@ class KinyerasEredmeny:
     adat: FuvarIgenyAdat
     mod: str  # "ai" | "minta"
     forras: str = ""  # pl. a minta levél címe, teszt módban
+    adathibak: list[str] = field(default_factory=list)  # a központi validálás által talált hibák
 
 
 def api_kulcs_elerheto(explicit_kulcs: Optional[str] = None) -> Optional[str]:
@@ -313,7 +315,8 @@ def fuvarigeny_kinyerese(szoveg: str, api_kulcs: Optional[str] = None, modell: s
         minta = talalt_minta(szoveg)
         if minta:
             from email_samples import minta_adat
-            return KinyerasEredmeny(minta_adat(minta), mod="minta", forras=minta.cim)
+            adat, hibak = av.validal(minta_adat(minta))
+            return KinyerasEredmeny(adat, mod="minta", forras=minta.cim, adathibak=hibak)
         ok = "nincs beállítva az ANTHROPIC_API_KEY" if not kulcs else "az `anthropic` csomag nincs telepítve"
         raise KinyerasiHiba(
             f"Teszt üzemmódban vagyunk ({ok}), és a beillesztett szöveg nem egyezik egyik "
@@ -327,7 +330,7 @@ def fuvarigeny_kinyerese(szoveg: str, api_kulcs: Optional[str] = None, modell: s
         nyers = valasz_normalizalasa(_hivja_a_modellt(rovid_szoveg, kulcs, modell))
 
     try:
-        adat = FuvarIgenyAdat.from_dict(nyers)
+        adat, adathibak = av.validal(FuvarIgenyAdat.from_dict(nyers))  # típuskonverzió, tartományok
     except Exception as exc:
         raise KinyerasiHiba(f"A modell válasza nem dolgozható fel: {exc}") from exc
     _GYORSITOTAR[gy_kulcs] = nyers  # csak a sikeresen feldolgozott választ jegyezzük meg
@@ -336,4 +339,4 @@ def fuvarigeny_kinyerese(szoveg: str, api_kulcs: Optional[str] = None, modell: s
         adat.altalanos_megjegyzesek.append(
             f"A levél hosszabb volt {MAX_LEVEL_HOSSZ} karakternél, a feldolgozás csak az elejét vette figyelembe."
         )
-    return KinyerasEredmeny(adat, mod="ai", forras=modell)
+    return KinyerasEredmeny(adat, mod="ai", forras=modell, adathibak=adathibak)

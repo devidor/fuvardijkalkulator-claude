@@ -205,6 +205,7 @@ A tároló közvetlenül telepíthető: **Create app** → tároló, `main` ág,
 | `email_schema.py` | Kinyert fuvarigény adatszerkezete (érték / megbízhatóság / megjegyzés) |
 | `email_samples.py` | Mintalevelek és rögzített eredményük (teszt üzemmód, tesztek) |
 | `email_extraction.py` | AI-hívás (Anthropic/Claude), séma, gyorsítótár, hibakezelés |
+| `ai_adat_validacio.py` | Az AI-adatok központi validálása és típuskonverziója: számmezők (tartománnyal), logikai és felsorolt mezők; érvénytelen érték → hiányzó + magyar hibaüzenet, önkényes alapérték nélkül |
 | `email_mapping.py` | Kitöltési terv: a jóváhagyott adatlap → a kalkulátor mezői (Streamlit-független) |
 | `gmail_oauth.py` | OAuth 2.0 + PKCE: `FuggoKeresTar` (state), `engedelyezesi_url`, `kod_csere`, `frissites`, `visszavonas`, `Token`, `OAuthKonfig` |
 | `gmail_client.py` | Gmail API, csak olvasás: `profil_cim`, `utolso_levelek`, `level_lekerese`, `torzs_szovege`, `ai_bemenet`, `fuvar_keres_pontszam` |

@@ -62,24 +62,11 @@ class KinyertMezo:
         return cls(ertek=ertek, bizonyossag=bizonyossag, megjegyzes=(d.get("megjegyzes") or "").strip())
 
 
-def _szam_mezo(d, egesz: bool = False) -> KinyertMezo:
-    """Számmező: szövegként kapott számot („120”, „1 200,5”) számmá alakít; ha nem szám, hiányzónak
-    jelöli megjegyzéssel – nem találja ki az értéket."""
-    m = KinyertMezo.from_dict(d)
-    if m.ertek is None or isinstance(m.ertek, bool) or isinstance(m.ertek, (int, float)):
-        if isinstance(m.ertek, bool):
-            return KinyertMezo(None, Bizonyossag.HIANYZIK, f"nem számérték: {m.ertek}")
-        return m
-    szoveg = str(m.ertek).replace(" ", "").replace(" ", "").replace(",", ".")
-    try:
-        szam = float(szoveg)
-    except ValueError:
-        return KinyertMezo(None, Bizonyossag.HIANYZIK, f"nem értelmezhető szám: „{m.ertek}” – adja meg kézzel")
-    if egesz:
-        if szam != int(szam):
-            return KinyertMezo(None, Bizonyossag.HIANYZIK, f"nem egész szám: „{m.ertek}” – adja meg kézzel")
-        szam = int(szam)
-    return KinyertMezo(szam, m.bizonyossag, m.megjegyzes)
+def _lista(ertek) -> list:
+    """Listamező: egyetlen (nem lista) értéket egyelemű listaként kezel – egy szöveget nem bont betűkre."""
+    if ertek is None or ertek == "":
+        return []
+    return list(ertek) if isinstance(ertek, (list, tuple)) else [ertek]
 
 
 @dataclass
@@ -117,16 +104,16 @@ class RakomanyTetelAdat:
     def from_dict(cls, d: dict) -> "RakomanyTetelAdat":
         return cls(
             nev=KinyertMezo.from_dict(d.get("nev")),
-            darab=_szam_mezo(d.get("darab"), egesz=True),
-            hossz_cm=_szam_mezo(d.get("hossz_cm")),
-            szelesseg_cm=_szam_mezo(d.get("szelesseg_cm")),
-            magassag_cm=_szam_mezo(d.get("magassag_cm")),
-            suly_kg=_szam_mezo(d.get("suly_kg")),
+            darab=KinyertMezo.from_dict(d.get("darab")),
+            hossz_cm=KinyertMezo.from_dict(d.get("hossz_cm")),
+            szelesseg_cm=KinyertMezo.from_dict(d.get("szelesseg_cm")),
+            magassag_cm=KinyertMezo.from_dict(d.get("magassag_cm")),
+            suly_kg=KinyertMezo.from_dict(d.get("suly_kg")),
             halmozhato=KinyertMezo.from_dict(d.get("halmozhato")),
-            halmozasi_szint=_szam_mezo(d.get("halmozasi_szint"), egesz=True),
+            halmozasi_szint=KinyertMezo.from_dict(d.get("halmozasi_szint")),
             raklaptipus=KinyertMezo.from_dict(d.get("raklaptipus")),
             suly_megadas=KinyertMezo.from_dict(d.get("suly_megadas")),
-            ossz_suly_kg=_szam_mezo(d.get("ossz_suly_kg")),
+            ossz_suly_kg=KinyertMezo.from_dict(d.get("ossz_suly_kg")),
             forgathato=KinyertMezo.from_dict(d.get("forgathato")),
         )
 
@@ -206,9 +193,10 @@ class FuvarIgenyAdat:
             felrako_helyek_szama=KinyertMezo.from_dict(d.get("felrako_helyek_szama")),
             lerako_helyek_szama=KinyertMezo.from_dict(d.get("lerako_helyek_szama")),
             ugyfel_celar=KinyertMezo.from_dict(d.get("ugyfel_celar")),
-            kulonleges_igenyek=[str(x).strip() for x in d.get("kulonleges_igenyek") or [] if str(x).strip()],
-            tetelek=[RakomanyTetelAdat.from_dict(t) for t in d.get("tetelek") or []],
-            altalanos_megjegyzesek=[str(x).strip() for x in d.get("altalanos_megjegyzesek") or [] if str(x).strip()],
+            kulonleges_igenyek=[str(x).strip() for x in _lista(d.get("kulonleges_igenyek")) if str(x).strip()],
+            tetelek=[RakomanyTetelAdat.from_dict(t) for t in _lista(d.get("tetelek")) if isinstance(t, dict)],
+            altalanos_megjegyzesek=[str(x).strip() for x in _lista(d.get("altalanos_megjegyzesek"))
+                                    if str(x).strip()],
         )
 
 

@@ -71,6 +71,8 @@ def automatikus_akadalyok(adat: FuvarIgenyAdat) -> list[str]:
                 akadalyok.append(f"{nev}: bizonytalan – {cimke}")
         if _hianyzik(t.halmozhato) and _hianyzik(t.halmozasi_szint):
             akadalyok.append(f"{nev}: hiányzik – halmozhatóság")
+        elif t.halmozhato.ertek is True and _hianyzik(t.halmozasi_szint):
+            akadalyok.append(f"{nev}: hiányzik – halmozási szint (a levél szerint halmozható, de nem tudni, hány szintig)")
         if t.tomeg_ellentmondas():
             akadalyok.append(f"{nev}: ellentmondásos tömeg")
     return akadalyok
