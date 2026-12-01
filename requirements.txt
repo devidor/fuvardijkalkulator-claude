@@ -3,3 +3,4 @@ pandas>=2.0
 plotly>=5.20,<7
 anthropic>=0.40,<1
 requests>=2.31,<3
+google-auth>=2.20,<3

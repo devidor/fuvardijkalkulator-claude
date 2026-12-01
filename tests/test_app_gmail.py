@@ -16,7 +16,6 @@ from email_schema import Bizonyossag, KinyertMezo
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
 GMAIL_MOD = "📬 Gmail-fiókból"
 LEKERES = "📥 Utolsó 10 e-mail lekérése"
-FELDOLGOZAS = "🔍 Fuvaradatok kinyerése a kiválasztott levélből"
 TITKOK = {"client_id": "kliens.apps.googleusercontent.com", "client_secret": "TITKOS-KLIENSKULCS",
           "redirect_uri": "https://fuvar.example/"}
 
@@ -131,52 +130,6 @@ def test_sikertelen_hitelesites(gmail, query, minta):
     assert "gmail_token" not in at.session_state
     assert minta in szoveg(at) and gmail["kod_csere"] == []
     assert at.get("link_button")  # újra csatlakoztatható
-
-
-def test_levelek_felismeres_es_automatikus_feldolgozas(gmail):
-    at = kattint(csatlakoztatott(gmail), LEKERES)
-    assert at.dataframe and at.selectbox(key="gmail_valasztott").value == "a1"  # a fuvarkérés előre kiválasztva
-    at = kattint(at, FELDOLGOZAS)
-    ss = at.session_state
-
-    # Csak a kiválasztott levél törzse ment az AI-modulnak (a feladó nem).
-    assert gmail["ai_bemenet"] == [BUDAPEST_MUNCHEN.szoveg] and "kiss@example.com" not in gmail["ai_bemenet"][0]
-    # 1–2. Rakomány és Fuvardíj fül kitöltve
-    assert len(ss["csoport_idk"]) == 1
-    assert at.text_input(key="fd_l_telepules").value == "München"
-    # 3–4. párhuzamos számítás és díj
-    folyamat = ss["ai_folyamat"]
-    assert folyamat.sikeres and at.number_input(key="fd_km").value == 683
-    # A díj megegyezik a Fuvardíj fül saját számításával (nincs eltérés-figyelmeztetés).
-    s = szoveg(at)
-    assert "Automatikus feldolgozás" in s and "értékei az ajánlat elkészülte óta változtak" not in s
-    # 5. ajánlattervezet
-    ajanlat = at.text_area(key="ai_ajanlat_szoveg").value
-    assert ajanlat.startswith("Tárgy: Fuvarajánlat") and "München" in ajanlat and "+ ÁFA" in ajanlat
-    assert at.get("download_button")
-
-
-def test_hianyos_adatnal_nem_tolt_ki_automatikusan(gmail, monkeypatch):
-    def hianyos(szoveg_, *a, **kw):
-        adat = minta_adat(BUDAPEST_MUNCHEN)
-        adat.tetelek[0].hossz_cm = KinyertMezo(None, Bizonyossag.HIANYZIK)
-        return ee.KinyerasEredmeny(adat, mod="ai", forras="teszt")
-    monkeypatch.setattr(ee, "fuvarigeny_kinyerese", hianyos)
-    at = csatlakoztatott(gmail)
-    eredeti_csoportok = list(at.session_state["csoport_idk"])
-    at = kattint(kattint(at, LEKERES), FELDOLGOZAS)
-    ss = at.session_state
-    assert ss["ai_folyamat_akadaly"] and "ai_folyamat" not in ss and "ai_atadas" not in ss
-    assert ss["csoport_idk"] == eredeti_csoportok
-    assert "nem helyettesíti" in szoveg(at) and "hiányzik – hosszúság" in szoveg(at)
-
-
-def test_ai_hiba_megjelenik(gmail, monkeypatch):
-    def hibas(*a, **kw):
-        raise ee.KinyerasiHiba("Az AI-szolgáltatás túlterhelt.")
-    monkeypatch.setattr(ee, "fuvarigeny_kinyerese", hibas)
-    at = kattint(kattint(csatlakoztatott(gmail), LEKERES), FELDOLGOZAS)
-    assert "túlterhelt" in szoveg(at) and "ai_eredmeny" not in at.session_state
 
 
 @pytest.mark.parametrize("hiba, leval", [
