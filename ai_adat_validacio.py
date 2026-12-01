@@ -33,6 +33,7 @@ class SzamSzabaly:
     egesz: bool
     minimum: float
     maximum: float
+    mertekegyseg: str = ""  # "cm" (hossz) vagy "kg" (tömeg): egyértelmű egységgel megadott érték átváltható
 
 
 # Fuvarozási adatok számmezői.
@@ -44,11 +45,11 @@ FUVAR_SZAM_MEZOK: dict[str, SzamSzabaly] = {
 # Rakománytételek számmezői (a Rakomány fül korlátai szerint).
 TETEL_SZAM_MEZOK: dict[str, SzamSzabaly] = {
     "darab": SzamSzabaly("darabszám", True, 1, 10000),
-    "hossz_cm": SzamSzabaly("hosszúság (cm)", False, 1, 2000),
-    "szelesseg_cm": SzamSzabaly("szélesség (cm)", False, 1, 500),
-    "magassag_cm": SzamSzabaly("magasság (cm)", False, 1, 500),
-    "suly_kg": SzamSzabaly("tömeg/egység (kg)", False, 0.1, 50000),
-    "ossz_suly_kg": SzamSzabaly("teljes tömeg (kg)", False, 0.1, 500000),
+    "hossz_cm": SzamSzabaly("hosszúság (cm)", False, 1, 2000, "cm"),
+    "szelesseg_cm": SzamSzabaly("szélesség (cm)", False, 1, 500, "cm"),
+    "magassag_cm": SzamSzabaly("magasság (cm)", False, 1, 500, "cm"),
+    "suly_kg": SzamSzabaly("tömeg/egység (kg)", False, 0.1, 50000, "kg"),
+    "ossz_suly_kg": SzamSzabaly("teljes tömeg (kg)", False, 0.1, 500000, "kg"),
     "halmozasi_szint": SzamSzabaly("halmozási szint", True, 1, 20),
 }
 
@@ -111,6 +112,31 @@ def szamma(ertek, egesz: bool = False) -> tuple[Optional[Szam], Optional[str]]:
     return szam, None
 
 
+# Egyértelmű mértékegységek és szorzójuk a célegységre (cm, illetve kg).
+MERTEKEGYSEGEK: dict[str, dict[str, float]] = {
+    "cm": {"mm": 0.1, "cm": 1.0, "dm": 10.0, "m": 100.0, "méter": 100.0, "meter": 100.0},
+    "kg": {"g": 0.001, "dkg": 0.01, "kg": 1.0, "t": 1000.0, "to": 1000.0, "tonna": 1000.0, "ton": 1000.0},
+}
+_EGYSEGES = re.compile(r"^\s*([+-]?[\d\s\xa0.,]+?)\s*([a-zA-ZéÉ]+)\.?\s*$")
+
+
+def mertekegyseg_atvaltas(ertek, cel: str) -> tuple[Optional[float], Optional[str]]:
+    """„1,2 m” → (120.0, „1,2 m → 120 cm”). Csak egyértelmű, ismert egységet vált át; más esetben (None, None)."""
+    if not isinstance(ertek, str) or cel not in MERTEKEGYSEGEK:
+        return None, None
+    m = _EGYSEGES.match(ertek)
+    if not m:
+        return None, None
+    szorzo = MERTEKEGYSEGEK[cel].get(m.group(2).lower())
+    if szorzo is None:
+        return None, None
+    szam, ok = szamma(m.group(1))
+    if ok or szam is None:
+        return None, None
+    eredmeny = round(szam * szorzo, 4)
+    return eredmeny, f"átváltva: {ertek.strip()} → {eredmeny:g} {cel}"
+
+
 def logikaiva(ertek) -> tuple[Optional[bool], Optional[str]]:
     if ertek is None or (isinstance(ertek, str) and not ertek.strip()):
         return None, None
@@ -141,13 +167,19 @@ def szam_mezo(mezo: KinyertMezo, szabaly: SzamSzabaly) -> tuple[KinyertMezo, Opt
     if mezo.ertek is None or mezo.bizonyossag == Bizonyossag.HIANYZIK:
         return KinyertMezo(None, Bizonyossag.HIANYZIK, mezo.megjegyzes), None
     ertek, ok = szamma(mezo.ertek, szabaly.egesz)
+    megjegyzes = mezo.megjegyzes
+    if ok and szabaly.mertekegyseg:
+        atvaltott, leiras = mertekegyseg_atvaltas(mezo.ertek, szabaly.mertekegyseg)
+        if atvaltott is not None:
+            ertek, ok = atvaltott, None
+            megjegyzes = "; ".join(x for x in (mezo.megjegyzes, leiras) if x)
     if ok is None and ertek is None:  # üres szöveg
         return KinyertMezo(None, Bizonyossag.HIANYZIK, mezo.megjegyzes), None
     if ok is None and not (szabaly.minimum <= ertek <= szabaly.maximum):
         ok = f"a megengedett tartományon kívül: {szabaly.minimum:g}–{szabaly.maximum:g}"
     if ok:
         return _hibas(mezo.ertek, ok), f"{szabaly.cimke}: érvénytelen érték („{_rovid(mezo.ertek)}”, {ok})"
-    return KinyertMezo(ertek, mezo.bizonyossag, mezo.megjegyzes), None
+    return KinyertMezo(ertek, mezo.bizonyossag, megjegyzes), None
 
 
 def logikai_mezo(mezo: KinyertMezo, cimke: str) -> tuple[KinyertMezo, Optional[str]]:

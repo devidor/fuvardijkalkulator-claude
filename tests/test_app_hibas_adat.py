@@ -16,7 +16,6 @@ from email_schema import FuvarIgenyAdat
 
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
 KINYERES = "🔍 Fuvaradatok kinyerése"
-GMAIL_KINYERES = "🔍 Fuvaradatok kinyerése a kiválasztott levélből"
 SZAMITAS = "⚡ Átadás + számítás + ajánlat"
 
 ALAP = {"felrakas_hely": {"ertek": "Székesfehérvár", "bizonyossag": "biztos"},
@@ -33,7 +32,8 @@ HIBAS = {
     "felrako_helyek_szama": "2 (Székesfehérvár, Tatabánya)",
     "lerako_helyek_szama": {"ertek": "kettő", "bizonyossag": "biztos"},
     "tetelek": [{"nev": "Raklap", "darab": {"ertek": "tizenkettő", "bizonyossag": "biztos"},
-                 "hossz_cm": "1,2 m", "szelesseg_cm": {"ertek": "80", "bizonyossag": "biztos"},
+                 "hossz_cm": "1,2 láb",  # ismeretlen mértékegység → érvénytelen
+                 "szelesseg_cm": {"ertek": "80", "bizonyossag": "biztos"},
                  "magassag_cm": {"ertek": 9999, "bizonyossag": "biztos"}, "suly_kg": "",
                  "ossz_suly_kg": "kb. 7 tonna", "halmozhato": "igen", "halmozasi_szint": "sok"}],
 }
@@ -140,51 +140,6 @@ def test_kezi_valtozatlan_hiba_sem_dont_le(monkeypatch):
 # ---------------------------------------------------------------------------
 # Gmail
 # ---------------------------------------------------------------------------
-
-
-def gmail_indit(monkeypatch, nyers) -> tuple[AppTest, list]:
-    hivasok = ai_valasz(monkeypatch, nyers)
-    monkeypatch.setattr(go.FuggoKeresTar, "felhasznal", lambda self, state, most=None: "ellenorzo")
-    monkeypatch.setattr(go, "kod_csere", lambda *a, **kw: go.Token("AT", time.time() + 3600, "RT"))
-    monkeypatch.setattr(gc, "profil_cim", lambda token, **_: "fuvar@example.com")
-    monkeypatch.setattr(gc, "utolso_levelek", lambda token, db=10, **_: [
-        gc.LevelFej("m1", "Ügyfél <u@example.com>", "Fwd: HU-8000 Székesfehérvár – AT-1230 Wien", "", "", 6,
-                    ["viszonylat (ország-irányítószám)"])])
-    monkeypatch.setattr(gc, "level_lekerese", lambda token, i, **_: gc.Level(i, "Ügyfél", "Ajánlatkérés", "",
-                                                                             "12 raklap Székesfehérvár – Wien"))
-    at = AppTest.from_file(APP, default_timeout=90)
-    at.secrets["gmail"] = {"client_id": "k", "client_secret": "t", "redirect_uri": "https://x.example/"}
-    at.query_params.update({"code": "kod", "state": "jo"})
-    at = futtat(at)
-    at.query_params.clear()
-    return kattint(kattint(at, "📥 Utolsó 10 e-mail lekérése"), GMAIL_KINYERES), hivasok
-
-
-def test_gmail_hibas_adat_megallitja_az_automatikus_kalkulaciot(monkeypatch):
-    at, hivasok = gmail_indit(monkeypatch, HIBAS)
-    ss = at.session_state
-    assert hivasok == ["Tárgy: Ajánlatkérés\n\n12 raklap Székesfehérvár – Wien"]
-    assert "gmail_token" in ss  # a Gmail-kapcsolat megmaradt
-    assert ss["ai_folyamat_akadaly"] and "ai_folyamat" not in ss and "ai_atadas" not in ss
-    akadalyok = " | ".join(ss["ai_folyamat_akadaly"])
-    assert "hiányzik – darabszám" in akadalyok and "hiányzik – hosszúság" in akadalyok
-    assert "halmozási szint" in akadalyok
-    s = szoveg(at)
-    assert "nem helyettesíti" in s and "Hibás adat – felrakóhelyek száma" in s
-
-
-def test_gmail_szoveges_de_ervenyes_adat_automatikusan_szamol(monkeypatch):
-    at, _ = gmail_indit(monkeypatch, SZOVEGES_DE_ERVENYES)
-    ss = at.session_state
-    assert "ai_folyamat_akadaly" not in ss
-    assert ss["ai_folyamat"].sikeres and at.number_input(key="fd_km").value == 262
-
-
-def test_gmail_varatlan_hiba_uzenetet_ad_nem_hibaoldalt(monkeypatch):
-    monkeypatch.setattr(af, "automatikus_akadalyok", lambda adat: (_ for _ in ()).throw(RuntimeError("x")))
-    at, _ = gmail_indit(monkeypatch, SZOVEGES_DE_ERVENYES)
-    assert "Váratlan hiba" in szoveg(at) and "tovább használható" in szoveg(at)
-    assert "gmail_token" in at.session_state and "ai_folyamat" not in at.session_state
 
 
 def test_validalt_eredmeny_az_ai_modulbol_tipushelyes(monkeypatch):

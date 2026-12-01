@@ -28,6 +28,8 @@ import gmail_client as gc
 import gmail_oauth as go
 import postal_lookup as irszk
 import rate_tables as rt
+import sheets_client as sc
+import sheets_export as sx
 from billing_config import ALAP_KEREKITES, ALAP_KG_PER_LDM, KEREKITESI_SZABALYOK, ElszamolasiKonfig
 from cargo_models import (
     MOD_EGYEDI, MOD_SZABVANYOS, MODOK, RAKLAP_TIPUSOK, SULY_EGYSEG, SULY_OSSZES, SZINT_FORDITOTT, SZINT_OPCIOK,
@@ -500,6 +502,8 @@ def atad_a_kalkulatornak(km_lekeressel: bool = True) -> None:
 
     # Mit írt be az AI – a következő átadás ehhez méri a kézi módosítást.
     ss_["ai_forras"] = {kulcs: ss_.get(kulcs) for kulcs in AI_CELMEZOK if kulcs in beallitas or kulcs == "fd_km"}
+    ss_["osszegzo_forras"] = "ai"
+    ss_["sheets_betoltes"] = None
     ss_["ai_atadas"] = {
         "csoportok": len(terv_.csoportok), "kihagyott": terv_.kihagyott_tetelek, "csere": terv_.csere,
         "km_lekeres": terv_.km_lekeres, "maps_link": tav.utvonal_link(honnan, hova),
@@ -793,7 +797,7 @@ def hely_cimke(elotag: str) -> str:
     return f"{hely} ({orszag})" if hely else orszag
 
 
-def szamitas_futtatasa(ismert_km: float | None = None) -> None:
+def szamitas_futtatasa(ismert_km: float | None = None, forras: str = "ai") -> None:
     """3–5. lépés a kalkulátor jelenlegi állapotából: párhuzamos rakomány- és távolságszámítás,
     majd díj és ajánlattervezet. A szálak csak másolt bemenetet kapnak; az eredményt itt, a fő
     folyamatban írjuk vissza a session state-be."""
@@ -807,13 +811,18 @@ def szamitas_futtatasa(ismert_km: float | None = None) -> None:
     cfg_ = ElszamolasiKonfig(kg_per_ldm=float(s_.kg_per_ldm), kerekites=s_.kerekites)
     honnan = tav.cim_szoveg(s_.fd_f_orszag, s_.get("fd_f_irsz") or "", s_.get("fd_f_telepules") or "")
     hova = tav.cim_szoveg(s_.fd_l_orszag, s_.get("fd_l_irsz") or "", s_.get("fd_l_telepules") or "")
-    kulonleges = tuple(x.strip() for x in (s_.get("ai_kulonleges") or "").split(";") if x.strip())
-    adatok = af.AjanlatAdatok(
-        honnan=hely_cimke("f"), hova=hely_cimke("l"), hivatkozas=s_.get("hivatkozas") or s_.get("ai_hivatkozas") or "",
-        kapcsolattarto=s_.get("ai_kapcs_nev") or "", felrakas_datum=s_.get("ai_f_datum") or "",
-        lerakas_datum=s_.get("ai_l_datum") or "", arunev=s_.get("ai_arunev") or "", potkocsi=str(s_.pk_tipus),
-        kulonleges=kulonleges,
-    )
+    if forras == "sheets":
+        adatok = af.AjanlatAdatok(honnan=hely_cimke("f"), hova=hely_cimke("l"), hivatkozas=s_.get("hivatkozas") or "",
+                                  potkocsi=str(s_.pk_tipus))
+    else:
+        kulonleges = tuple(x.strip() for x in (s_.get("ai_kulonleges") or "").split(";") if x.strip())
+        adatok = af.AjanlatAdatok(
+            honnan=hely_cimke("f"), hova=hely_cimke("l"),
+            hivatkozas=s_.get("hivatkozas") or s_.get("ai_hivatkozas") or "",
+            kapcsolattarto=s_.get("ai_kapcs_nev") or "", felrakas_datum=s_.get("ai_f_datum") or "",
+            lerakas_datum=s_.get("ai_l_datum") or "", arunev=s_.get("ai_arunev") or "", potkocsi=str(s_.pk_tipus),
+            kulonleges=kulonleges,
+        )
     eredmeny = af.folyamat(
         csoportok_, pk_, cfg_, float(s_.idokorlat), honnan, hova, s_.fd_f_orszag, s_.fd_l_orszag,
         tav.google_kulcs(), dij_beallitasok_allapotbol(), adatok, tavolsag_fv=tav.google_tavolsag,
@@ -850,7 +859,7 @@ def szamitas_es_ajanlat() -> None:
 def ajanlat_frissitese() -> None:
     """Újraszámolás a kalkulátor jelenlegi értékeivel (a már megadott km-rel, új Google-hívás nélkül)."""
     km = float(st.session_state.get("fd_km") or 0)
-    szamitas_futtatasa(ismert_km=km if km > 0 else None)
+    szamitas_futtatasa(ismert_km=km if km > 0 else None, forras=st.session_state.get("osszegzo_forras", "ai"))
 
 
 # ---------------------------------------------------------------------------
@@ -987,41 +996,241 @@ def gmail_levelek_lekerese() -> None:
 
 
 @hibaturo
-def gmail_feldolgozas() -> None:
-    """A kiválasztott levél: lekérés → AI-kinyerés → ellenőrzés → (megfelelő adatoknál) automatikus
-    kitöltés, párhuzamos számítás, díj és ajánlat."""
+def gmail_exportalas() -> None:
+    """A kiválasztott levél exportálása Google Sheets-be: Gmail → AI-kinyerés → validálás → táblázat.
+
+    Az AI által kinyert adatok NEM kerülnek a kalkulátor űrlapjaiba – csak a táblázatba; onnan a
+    „Google Sheets – Beérkezett fuvarajánlat-kérések” szakaszban tölthetők be.
+    """
     s_ = st.session_state
     level_id = s_.get("gmail_valasztott")
     token = gmail_hozzaferes()
     if not token or not level_id:
         return
+    konfig = sheets_konfig()
+    if not konfig or not sheets_engedelyezett(konfig):
+        gmail_uzenet("hiba", "A Google Sheets-exportálás nincs beállítva, vagy ez a Gmail-fiók nem jogosult rá.")
+        return
+    kliens = sheets_kliens(konfig)
+
+    def lekero(token_, uzenet_id):
+        level = gc.level_lekerese(token_, uzenet_id)
+        s_["gmail_level"] = {"felado": level.felado, "targy": level.targy, "datum": level.datum,
+                             "mellekletek": level.mellekletek, "szoveg": gc.ai_bemenet(level)}
+        return level
+
     try:
-        level = gc.level_lekerese(token, level_id)
+        eredmeny = sx.level_exportalasa(token, level_id, kliens, ee.fuvarigeny_kinyerese, lekero=lekero)
     except gc.GmailHiba as exc:
         gmail_hiba_kezelese(exc)
         return
-    szoveg = gc.ai_bemenet(level)
-    s_["gmail_level"] = {"felado": level.felado, "targy": level.targy, "datum": level.datum,
-                         "mellekletek": level.mellekletek, "szoveg": szoveg}
-    if not level.szoveg.strip():
-        gmail_uzenet("hiba", "A levélnek nincs feldolgozható szöveges tartalma (pl. csak melléklet).")
+    except (ee.KinyerasiHiba, sx.ExportHiba, sc.SheetsHiba) as exc:
+        gmail_uzenet("hiba", f"Az exportálás nem sikerült: {exc}")
+        return
+    if eredmeny.duplikalt and not eredmeny.potolt_tech:
+        gmail_uzenet("info", f"Ez a levél már szerepel a táblázatban ({eredmeny.fuvar_id}) – nem exportáltuk újra.")
+    else:
+        e = eredmeny.export
+        szoveg = (f"Exportálva a Google Sheets-be: {e.fuvar_id} ({len(e.fo_sorok)} sor) – állapot: {e.allapot}.")
+        if e.hianyzo:
+            szoveg += " Hiányzó (üresen hagyott) adatok: " + ", ".join(e.hianyzo) + "."
+        if e.ellenorzendo:
+            szoveg += " Ellenőrzendő: " + "; ".join(e.ellenorzendo) + "."
+        if eredmeny.potolt_tech:
+            szoveg += " (A fő sor már megvolt, csak a technikai adatokat pótoltuk.)"
+        gmail_uzenet("ok" if e.allapot == sx.ALLAPOT_KESZ else "figyelmeztetes", szoveg)
+    sheets_frissites()
+
+
+# ---------------------------------------------------------------------------
+# Google Sheets – beérkezett fuvarajánlat-kérések (szolgáltatásfiók, az alkalmazás szintjén)
+# ---------------------------------------------------------------------------
+
+SHEETS_UZENET = "sheets_uzenet"
+
+
+def sheets_konfig() -> sc.SheetsKonfig | None:
+    try:
+        return sc.konfig_betoltese(st.secrets.get("sheets"), st.secrets.get("gcp_service_account"))
+    except Exception:
+        return None
+
+
+def sheets_engedelyezett(konfig: sc.SheetsKonfig) -> bool:
+    """A táblázat üzleti adatot tartalmaz: csak csatlakoztatott (és ha meg van adva, engedélyezett) Gmail-fiókkal."""
+    s_ = st.session_state
+    if not s_.get("gmail_token"):
+        return False
+    if not konfig.engedelyezett_cimek:
+        return True
+    return (s_.get("gmail_cim") or "").strip().lower() in konfig.engedelyezett_cimek
+
+
+def sheets_kliens(konfig: sc.SheetsKonfig) -> sc.SheetsKliens:
+    return sc.SheetsKliens(konfig.spreadsheet_id, sc.munkamenet(konfig))
+
+
+def sheets_uzenet(szint: str, szoveg: str) -> None:
+    st.session_state[SHEETS_UZENET] = (szint, szoveg)
+
+
+def sheets_fuvarok_olvasasa(kliens: sc.SheetsKliens) -> list[sx.FuvarSor]:
+    kliens.elokeszites()
+    return sx.sorok_osszekapcsolasa(kliens.fo_sorok(), kliens.tech_sorok())
+
+
+@hibaturo
+def sheets_frissites() -> None:
+    konfig = sheets_konfig()
+    if not konfig or not sheets_engedelyezett(konfig):
         return
     try:
-        eredmeny = ee.fuvarigeny_kinyerese(szoveg)  # csak a kiválasztott levél tárgya és szövege
-    except ee.KinyerasiHiba as exc:
-        s_.pop("ai_eredmeny", None)
-        gmail_uzenet("hiba", str(exc))
-        return
-    eredmeny = ai_eredmeny_betoltese(eredmeny)  # központi validálás + betöltés
-    # Az érvénytelen értékek a validálás után „hiányzó”-k, így a kötelező mezők hibáit ez is elkapja;
-    # a nem kötelező mezők hibái (pl. pénznem) csak az adatlapon jelennek meg, nem állítják le a folyamatot.
-    akadalyok = af.automatikus_akadalyok(eredmeny.adat)
-    if akadalyok:
-        s_["ai_folyamat_akadaly"] = akadalyok
-        return
-    if s_.get("gmail_auto", True):
-        szamitas_es_ajanlat()
+        st.session_state["sheets_fuvarok"] = sheets_fuvarok_olvasasa(sheets_kliens(konfig))
+    except sc.SheetsHiba as exc:
+        sheets_uzenet("hiba", f"A táblázat beolvasása nem sikerült: {exc}")
 
+
+def _normal(s: str) -> str:
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", (s or "").lower()) if not unicodedata.combining(c)).strip()
+
+
+def orszag_dontes(irsz: str, telepules: str, ai_orszag: str) -> tuple[str | None, list[str], str]:
+    """(egyértelmű országkód vagy None, jelölt országkódok, irányítószám előtag nélkül).
+
+    „AT-1230” alakból az ország egyértelmű. Egyébként Google-kulccsal a meglévő országfelismerés
+    (Geocoding) adja a jelölteket, a település nevével szűrve; ha így sem egyértelmű, vagy nincs kulcs,
+    a felhasználónak kell megerősítenie (az AI-ból származó ország csak előválasztás).
+    """
+    kod, tiszta = cd.orszag_elotag(irsz or "")
+    if kod:
+        return kod, [kod], tiszta
+    jeloltek: list[tuple] = []
+    kulcs = tav.google_kulcs()
+    if kulcs and tiszta:
+        try:
+            jeloltek = orszag_felismerese_gyorsitotarral(tiszta, kulcs, ai_orszag or None)
+        except cd.GeocodeHiba:
+            jeloltek = []
+    if jeloltek and telepules:
+        illeszkedo = [j for j in jeloltek if _normal(telepules) in _normal(j[2]) or _normal(j[2]) in _normal(telepules)]
+        jeloltek = illeszkedo or jeloltek
+    kodok = list(dict.fromkeys(j[0] for j in jeloltek))
+    if len(kodok) == 1:
+        return kodok[0], kodok, tiszta
+    if not kodok and ai_orszag in ORSZAG_KODOK:
+        kodok = [ai_orszag]
+    return None, kodok, tiszta
+
+
+def sheets_sor_valasztva() -> None:
+    """A táblázat egy sorának kiválasztása (st.dataframe egysoros kijelölés) → betöltés."""
+    s_ = st.session_state
+    sorok = ((s_.get("sheets_tabla") or {}).get("selection") or {}).get("rows") or []
+    fuvarok = s_.get("sheets_fuvarok") or []
+    if sorok and sorok[0] < len(fuvarok) and fuvarok[sorok[0]].fuvar_id:
+        s_["sheets_valasztott"] = fuvarok[sorok[0]].fuvar_id
+        sheets_betoltes()
+
+
+@hibaturo
+def sheets_betoltes() -> None:
+    """A kiválasztott fuvar adatai közvetlenül a táblázatból (új AI-hívás nélkül) a Rakomány és a Fuvardíj fülre."""
+    s_ = st.session_state
+    fid = s_.get("sheets_valasztott")
+    konfig = sheets_konfig()
+    if not fid or not konfig or not sheets_engedelyezett(konfig):
+        return
+    try:
+        fuvarok = sheets_fuvarok_olvasasa(sheets_kliens(konfig))  # friss adat a táblázatból
+    except sc.SheetsHiba as exc:
+        sheets_uzenet("hiba", f"A táblázat beolvasása nem sikerült: {exc}")
+        return
+    s_["sheets_fuvarok"] = fuvarok
+    sor = next((f for f in fuvarok if f.fuvar_id == fid), None)
+    if sor is None:
+        sheets_uzenet("hiba", f"A(z) {fid} fuvar már nem található a táblázatban.")
+        return
+    b = sx.betoltendo(sor)
+    for kulcs in ("ai_folyamat", "ai_folyamat_akadaly", "ai_ajanlat_szoveg", "ai_atadas"):
+        s_.pop(kulcs, None)
+
+    # Rakomány mód: A–E → a meglévő rakománycsoport-mezők (mintha kézzel töltötték volna ki).
+    gid = None
+    if b.rakomany:
+        for regi in list(s_.csoport_idk):
+            csoport_torol(regi)
+        csoport_hozzaad(nev=f"{fid}", mod=MOD_EGYEDI, darab=int(b.rakomany["darab"]),
+                        hossz=float(b.rakomany["hossz"]), szel=float(b.rakomany["szel"]),
+                        mag=float(b.rakomany["mag"]), suly_mod=SULY_EGYSEG, suly=float(b.rakomany["suly"]))
+        gid = s_.csoport_idk[-1]
+
+    # Fuvardíj mód: F–I → irányítószám és település; ország a meglévő felismeréssel.
+    dontes = {}
+    for elotag, irsz, telepules, ai_orszag in (("f", b.f_irsz, b.f_telepules, sor.f_orszag_ai),
+                                                ("l", b.l_irsz, b.l_telepules, sor.l_orszag_ai)):
+        for nev in ("telep_opciok", "telep_info", "felismeres"):
+            s_.pop(f"fd_{elotag}_{nev}", None)
+        kod, jeloltek, tiszta = orszag_dontes(irsz, telepules, ai_orszag)
+        s_[f"fd_{elotag}_irsz"] = tiszta
+        s_[f"fd_{elotag}_telepules"] = telepules
+        if kod:
+            s_[f"fd_{elotag}_orszag"] = kod
+        dontes[elotag] = {"kod": kod, "jeloltek": jeloltek, "ai": ai_orszag}
+    javaslat_frissitese()
+    s_.fd_km = 0.0
+    for kulcs in ("fd_km_forras", "fd_km_hiba"):
+        s_.pop(kulcs, None)
+    s_["viszonylat"] = f"{b.f_telepules or b.f_irsz} – {b.l_telepules or b.l_irsz}".strip(" –")
+    s_["hivatkozas"] = fid
+    s_["sheets_betoltes"] = {"fid": fid, "gid": gid, "hianyzo": b.hianyzo, "orszag": dontes,
+                             "allapot": sor.allapot, "ellenorzendo": sor.ellenorzendo, "megjegyzes": sor.megjegyzes}
+    for kulcs in ("sheets_halmozas", "sheets_forgathato", "sheets_f_orszag", "sheets_l_orszag"):
+        s_.pop(kulcs, None)
+    s_["osszegzo_forras"] = "sheets"
+
+
+@hibaturo
+def sheets_megerosites() -> None:
+    """A táblázatban nem szereplő adatok (halmozhatóság, forgathatóság, bizonytalan ország) megerősítése,
+    majd a meglévő párhuzamos rakomány- és távolságszámítás, díj és ajánlat."""
+    s_ = st.session_state
+    b = s_.get("sheets_betoltes")
+    if not b:
+        return
+    hianyzik = []
+    gid = b["gid"]
+    if gid is not None:
+        if s_.get("sheets_halmozas") not in SZINT_OPCIOK:
+            hianyzik.append("halmozhatóság")
+        if s_.get("sheets_forgathato") not in ("igen", "nem"):
+            hianyzik.append("forgathatóság")
+    for elotag, nev in (("f", "felrakó"), ("l", "lerakó")):
+        if not b["orszag"][elotag]["kod"] and s_.get(f"sheets_{elotag}_orszag") not in ORSZAG_KODOK:
+            hianyzik.append(f"{nev} ország")
+    if hianyzik:
+        sheets_uzenet("hiba", "Kérjük, erősítse meg: " + ", ".join(hianyzik) + ".")
+        return
+    if gid is not None and gid in s_.csoport_idk:
+        s_[k("szint_opcio", gid)] = s_["sheets_halmozas"]
+        s_[k("forgathato", gid)] = s_["sheets_forgathato"] == "igen"
+    for elotag in ("f", "l"):
+        if not b["orszag"][elotag]["kod"]:
+            s_[f"fd_{elotag}_orszag"] = s_[f"sheets_{elotag}_orszag"]
+            b["orszag"][elotag]["kod"] = s_[f"sheets_{elotag}_orszag"]
+    javaslat_frissitese()
+    b["megerositve"] = True
+    honnan = tav.cim_szoveg(s_.fd_f_orszag, s_.get("fd_f_irsz") or "", s_.get("fd_f_telepules") or "")
+    hova = tav.cim_szoveg(s_.fd_l_orszag, s_.get("fd_l_irsz") or "", s_.get("fd_l_telepules") or "")
+    s_["ai_atadas"] = {"csoportok": 1 if gid is not None else 0, "kihagyott": 0, "csere": True,
+                       "km_lekeres": bool(tav.google_kulcs()), "maps_link": tav.utvonal_link(honnan, hova),
+                       "megerositetlen": 0}
+    s_["osszegzo_forras"] = "sheets"
+    if gid is None:
+        sheets_uzenet("figyelmeztetes", "A rakományadatok hiányosak a táblázatban – a Fuvardíj fül kitöltve, "
+                                        "a rakományt adja meg kézzel a 📦 Rakomány fülön.")
+        return
+    szamitas_futtatasa(forras="sheets")
 
 gmail_visszateres_kezelese()
 
@@ -1102,6 +1311,7 @@ tab_ai, tab_rakomany, tab_visszaig, tab_dij, tab_eredmeny, tab_sugo = st.tabs(
 # ---------------------------------------------------------------------------
 
 ai_osszegzo_hely = None
+sheets_osszegzo_hely = None
 
 GMAIL_UZENET_SZINT = {"ok": "ok", "info": "info", "hiba": "hiba", "figyelmeztetes": "figyelmeztetes"}
 
@@ -1128,10 +1338,6 @@ def gmail_felulet() -> None:
     c1, c2 = st.columns([3, 1], vertical_alignment="center")
     c1.markdown(f"Csatlakoztatott Gmail-fiók: `{s_.get('gmail_cim') or 'ismeretlen cím'}`")
     c2.button("Leválasztás", on_click=gmail_levalasztas, width="stretch")
-    s_.setdefault("gmail_auto", True)
-    st.checkbox("Megfelelő adatok esetén automatikus kitöltés, számítás és ajánlat-előkészítés", key="gmail_auto",
-                help="Csak akkor indul el, ha a levélből minden számításhoz szükséges adat egyértelműen kiolvasható. "
-                     "Hiányzó vagy bizonytalan adatnál megáll, és a lenti adatlapon kell kiegészíteni.")
     st.button(f"📥 Utolsó {gc.LEVELEK_SZAMA} e-mail lekérése", on_click=gmail_levelek_lekerese)
 
     levelek: list[gc.LevelFej] | None = s_.get("gmail_levelek")
@@ -1149,16 +1355,108 @@ def gmail_felulet() -> None:
             if s_.get("gmail_valasztott") not in cimkek:
                 s_["gmail_valasztott"] = levelek[0].id
             st.selectbox("Feldolgozandó e-mail", list(cimkek), format_func=cimkek.get, key="gmail_valasztott")
-            st.button("🔍 Fuvaradatok kinyerése a kiválasztott levélből", on_click=gmail_feldolgozas, type="primary")
+            sheets_kesz = bool(sheets_konfig())
+            st.button("📤 E-mail exportálása Google Sheets-be", on_click=gmail_exportalas, type="primary",
+                      disabled=not sheets_kesz,
+                      help="A meglévő AI-modul kinyeri és ellenőrzi a fuvaradatokat, majd a Google Sheets-táblázatba "
+                           "menti őket (a kalkulátor űrlapjait nem tölti ki). Egy levél csak egyszer exportálható.")
+            if not sheets_kesz:
+                st.caption("Az exportáláshoz állítsa be a Google Sheets-integrációt (lásd lent).")
 
     level = s_.get("gmail_level")
     if level:
-        with st.expander(f"Feldolgozott levél: {level['targy'] or '(nincs tárgy)'}"):
+        with st.expander(f"Exportált levél: {level['targy'] or '(nincs tárgy)'}"):
             st.caption(f"Feladó: {level['felado']} · {level['datum']}")
             if level["mellekletek"]:
                 st.caption("Mellékletek (nem kerültek feldolgozásra): " + ", ".join(level["mellekletek"]))
             st.caption("Az AI-modulnak átadott tartalom (csak a tárgy és a szöveges törzs):")
             st.code(level["szoveg"], language=None, wrap_lines=True)
+
+
+def sheets_felulet():
+    """„Google Sheets – Beérkezett fuvarajánlat-kérések” szakasz. A számítási összefoglaló helyét adja vissza."""
+    s_ = st.session_state
+    st.markdown("##### Google Sheets – Beérkezett fuvarajánlat-kérések")
+    uzenet = s_.pop(SHEETS_UZENET, None)
+    if uzenet:
+        st.markdown(uzenet_html(Uzenet(GMAIL_UZENET_SZINT.get(uzenet[0], "info"), uzenet[1])), unsafe_allow_html=True)
+    konfig = sheets_konfig()
+    if not konfig:
+        st.markdown(uzenet_html(Uzenet(
+            "info", "A Google Sheets-integráció nincs beállítva. A Streamlit Secretsben adja meg a [sheets] "
+                    "spreadsheet_id és a [gcp_service_account] (szolgáltatásfiók-kulcs) értékét – lásd README.")),
+            unsafe_allow_html=True)
+        return None
+    if not sheets_engedelyezett(konfig):
+        st.caption("A táblázat megtekintéséhez és betöltéséhez csatlakoztasson egy engedélyezett Gmail-fiókot "
+                   "(E-mail forrása → 📬 Gmail-fiókból).")
+        return None
+
+    c1, c2 = st.columns(2)
+    c1.link_button("📄 Google Sheets megnyitása", konfig.url, width="stretch")
+    c2.button("🔄 Táblázat frissítése", on_click=sheets_frissites, width="stretch")
+    fuvarok: list[sx.FuvarSor] | None = s_.get("sheets_fuvarok")
+    if fuvarok is None:
+        st.caption("Kattintson a „Táblázat frissítése” gombra a mentett fuvarajánlat-kérések betöltéséhez.")
+        return None
+    if not fuvarok:
+        st.info("A táblázatban még nincs fuvarajánlat-kérés. Exportáljon egy levelet a Gmail-listából.")
+        return None
+
+    st.caption("Válasszon ki egy sort a táblázatban – az adatai automatikusan betöltődnek a kalkulátorba.")
+    st.dataframe(pd.DataFrame([{
+        "Fuvarazonosító": f.fuvar_id or "(nincs)", "Állapot": f.allapot or "–",
+        "Darab": f[0], "Hossz (cm)": f[1], "Szél. (cm)": f[2], "Mag. (cm)": f[3], "Egységtömeg (kg)": f[4],
+        "Felrakó": f"{sx.irsz_szoveg(f[5])} {f[6]}".strip(), "Lerakó": f"{sx.irsz_szoveg(f[7])} {f[8]}".strip(),
+        "Hiányzó / ellenőrzendő": "; ".join(x for x in (f.hianyzo, f.ellenorzendo) if x),
+    } for f in fuvarok]).astype(str), hide_index=True, width="stretch", key="sheets_tabla",
+        on_select=sheets_sor_valasztva, selection_mode="single-row")
+    azonositok = [f.fuvar_id for f in fuvarok if f.fuvar_id]
+    if azonositok:
+        if s_.get("sheets_valasztott") not in azonositok:
+            s_["sheets_valasztott"] = azonositok[0]
+        v1, v2 = st.columns([3, 1], vertical_alignment="bottom")
+        v1.selectbox("Fuvarajánlat-kérés", azonositok, key="sheets_valasztott")
+        v2.button("⬇️ Betöltés a kalkulátorba", on_click=sheets_betoltes, type="primary", width="stretch")
+
+    b = s_.get("sheets_betoltes")
+    if not b:
+        return None
+    uzenetek = [Uzenet("ok", f"A(z) {b['fid']} adatai betöltve: "
+                       + ("📦 Rakomány fül (darab, méretek, egységtömeg) és " if b["gid"] is not None else "")
+                       + "💶 Fuvardíj fül (irányítószámok, települések).")]
+    if b["hianyzo"]:
+        uzenetek.append(Uzenet("hiba", "A rakomány nem tölthető be – " + "; ".join(b["hianyzo"])
+                                       + ". Javítsa a táblázatban, vagy adja meg kézzel a 📦 Rakomány fülön."))
+    if b.get("allapot") and b["allapot"] != sx.ALLAPOT_KESZ:
+        uzenetek.append(Uzenet("figyelmeztetes", f"Állapot a táblázatban: {b['allapot']}"
+                                                 + (f" – {b['megjegyzes']}" if b.get("megjegyzes") else "")))
+    if b.get("ellenorzendo"):
+        uzenetek.append(Uzenet("figyelmeztetes", f"Ellenőrzendő: {b['ellenorzendo']}"))
+    uzenetek_megjelenitese(uzenetek)
+
+    if not b.get("megerositve"):
+        st.markdown("###### Megerősítés a számítás előtt")
+        st.caption("A táblázatban nem szereplő adatokat a program nem feltételezi – adja meg őket.")
+        m1, m2 = st.columns(2)
+        if b["gid"] is not None:
+            m1.selectbox("Halmozhatóság", [o for o, v in SZINT_OPCIOK.items() if v is not None], index=None,
+                         key="sheets_halmozas", placeholder="Válasszon…")
+            m2.radio("90°-kal elforgatható", ["igen", "nem"], index=None, key="sheets_forgathato", horizontal=True)
+        for elotag, nev, oszlop in (("f", "Felrakó ország", m1), ("l", "Lerakó ország", m2)):
+            d = b["orszag"][elotag]
+            if d["kod"]:
+                oszlop.caption(f"{nev}: {rt.orszag_cimke(d['kod'])} (az irányítószám alapján)")
+            else:
+                opciok = d["jeloltek"] or ORSZAG_KODOK
+                if s_.get(f"sheets_{elotag}_orszag") not in opciok:
+                    s_[f"sheets_{elotag}_orszag"] = d["ai"] if d["ai"] in opciok else None
+                oszlop.selectbox(f"{nev} – nem egyértelmű, erősítse meg", opciok, key=f"sheets_{elotag}_orszag",
+                                 format_func=rt.orszag_cimke, placeholder="Válasszon…",
+                                 help="Az irányítószámból és a településből nem azonosítható egyértelműen. "
+                                      "Az előválasztás (ha van) a levélből kinyert ország.")
+        st.button("✅ Megerősítés és számítás", on_click=sheets_megerosites, type="primary")
+    return st.container()
 
 
 with tab_ai:
@@ -1396,6 +1694,9 @@ with tab_ai:
                                           "ajánlat” gombra.")]
                 + [Uzenet("hiba", a) for a in akadalyok])
         ai_osszegzo_hely = st.container()
+
+    st.divider()
+    sheets_osszegzo_hely = sheets_felulet()
 
 # ---------------------------------------------------------------------------
 # Rakomány fül – bemenet
@@ -2161,10 +2462,12 @@ with tab_sugo:
    profit, pótdíjak, árfolyam) az átadás soha nem módosítja, és a kézzel átírt mezőket csak megerősítés után írja felül.
    **Gmail-fiókból** (*E-mail forrása* → *📬 Gmail-fiókból*): *Gmail-fiók csatlakoztatása* (új lapon, csak olvasási
    jog) → *Utolsó 10 e-mail lekérése* (a valószínű fuvarajánlat-kérések ✅ jelet kapnak) → válassza ki a levelet →
-   *Fuvaradatok kinyerése a kiválasztott levélből*. Ha minden számításhoz szükséges adat egyértelmű, a program
-   automatikusan kitölti a Rakomány és a Fuvardíj fület, párhuzamosan kiszámolja a rakományt és a távolságot, majd
-   a díjat, és előkészíti a fuvarajánlat-tervezetet. Hiányzó vagy bizonytalan adatnál megáll: egészítse ki az
-   adatlapot, és kattintson az *⚡ Átadás + számítás + ajánlat* gombra. Az alkalmazás levelet nem küld.
+   *E-mail exportálása Google Sheets-be*: az AI kinyeri és ellenőrzi a kilenc fuvaradatot (darab, méretek cm-ben,
+   egységtömeg kg-ban, irányítószámok, települések), és a táblázatba menti – a kalkulátor űrlapjait nem tölti ki.
+   A *Google Sheets – Beérkezett fuvarajánlat-kérések* szakaszban válasszon egy sort: az adatai betöltődnek a
+   Rakomány és a Fuvardíj fülre. A táblázatban nem szereplő halmozhatóságot, forgathatóságot és a nem egyértelmű
+   országot erősítse meg, majd a *Megerősítés és számítás* elvégzi a rakomány- és távolságszámítást, a díjat és
+   előkészíti az ajánlatot. Az alkalmazás levelet nem küld.
 1. **Pótkocsi** (oldalsáv): válassza ki a típust (Normál 1360 × 245 × 270 cm, Semi-mega 285 cm, Mega 300 cm
    belmagasság). Ha a rakodótér egy része nem használható, jelölje be *„A szabad rakodótér eltér a névlegestől”*
    opciót, és adja meg a szabad méreteket.
@@ -2271,8 +2574,10 @@ with osszegzo_hely:
 # ---------------------------------------------------------------------------
 
 atadas = ss.get("ai_atadas")
-if ai_osszegzo_hely is not None and atadas:
-    with ai_osszegzo_hely:
+sheets_forras = ss.get("osszegzo_forras") == "sheets"
+osszegzo_hely = sheets_osszegzo_hely if sheets_forras else ai_osszegzo_hely
+if osszegzo_hely is not None and atadas:
+    with osszegzo_hely:
         visszajelzes = []
         if atadas["csoportok"]:
             visszajelzes.append(Uzenet("ok", (
@@ -2333,11 +2638,11 @@ if ai_osszegzo_hely is not None and atadas:
                         "Útvonal megnyitása a Google Maps-ben ↗</a></div>", unsafe_allow_html=True)
 
         tajekoztato = []
-        if ss.get("ai_celar"):
+        if ss.get("ai_celar") and not sheets_forras:
             tajekoztato.append(Uzenet("info", f"Az ügyfél célára: {ss.ai_celar}"
                                       + (f" – a kalkulált ajánlott ár: {penz(dij.ajanlott_ar, dij.penznem)}." if dij else ".")
                                       + " Az összevetés tájékoztató, a díjat nem módosítja."))
-        if ss.get("ai_f_datum") or ss.get("ai_l_datum"):
+        if (ss.get("ai_f_datum") or ss.get("ai_l_datum")) and not sheets_forras:
             tajekoztato.append(Uzenet("info", f"Felrakás: {ss.get('ai_f_datum') or '–'} · lerakás: "
                                               f"{ss.get('ai_l_datum') or '–'}"))
         uzenetek_megjelenitese(tajekoztato)

@@ -126,12 +126,12 @@ jóváhagyásra/szerkesztésre várnak, mielőtt a kalkulátorba kerülnek.
    lapban folytassa. Megjelenik a csatlakoztatott Gmail-cím.
 3. **📥 Utolsó 10 e-mail lekérése** – táblázat a beérkezett levelekről; a valószínű fuvarajánlat-kérések
    ✅ jelet kapnak, és közülük az első előre ki van választva.
-4. **🔍 Fuvaradatok kinyerése a kiválasztott levélből** – a meglévő AI-modul (Claude) kinyeri az adatokat.
-5. Ha minden számításhoz szükséges adat egyértelmű (helyek, országok, darabszám, méretek, tömeg, halmozhatóság), és
-   az *automatikus kitöltés* be van kapcsolva: (1) kitölti a Rakomány fület, (2) a Fuvardíj fület, (3) párhuzamosan
-   elindítja a rakomány- és a távolságszámítást, (4) mindkettő sikere után kiszámolja a díjat, (5) előkészíti a
-   fuvarajánlat-tervezetet (szerkeszthető, .txt-ként letölthető). Hiányzó vagy bizonytalan adatnál megáll, és
-   felsorolja, mit kell kiegészíteni; ezután az **⚡ Átadás + számítás + ajánlat** gomb indítja a folyamatot.
+4. **📤 E-mail exportálása Google Sheets-be** – a meglévő AI-modul (Claude) kinyeri és ellenőrzi az adatokat, és a
+   táblázatba menti őket (lásd [Google Sheets-integráció](#google-sheets-integráció)). A kalkulátor űrlapjai ekkor
+   még nem változnak.
+5. **Google Sheets – Beérkezett fuvarajánlat-kérések**: sor kiválasztása → betöltés a Rakomány és a Fuvardíj fülre →
+   halmozhatóság, forgathatóság (és ha kell, ország) megerősítése → **✅ Megerősítés és számítás**: párhuzamos
+   rakomány- és távolságszámítás, majd díj és szerkeszthető, letölthető fuvarajánlat-tervezet.
 6. **🔄 Ajánlat frissítése** – a Fuvardíj fülön módosított paraméterekkel (vagy kézzel megadott km-rel) újraszámol;
    ha a fül díja eltér az ajánlatétól, a felület figyelmeztet.
 7. **Leválasztás** – a Google-hozzáférést visszavonja, és törli a munkamenetből a tokent és a levéllistát.
@@ -164,6 +164,112 @@ jóváhagyásra/szerkesztésre várnak, mielőtt a kalkulátorba kerülnek.
   (magyar/angol/német), AI-hívás nélkül – csak javaslat, a levelet mindig a felhasználó választja ki.
 - Az ajánlattervezet a Fuvardíj fül díjparamétereivel készül; a *Fuvarozó által visszaigazolt* és a *Kézi* LDM-alapnál
   az ajánlat a tervezett elszámolási LDM-mel számol (eltérés esetén a felület figyelmeztet).
+
+## Google Sheets-integráció
+
+A Google Sheets a Gmail és a kalkulátor közötti köztes adattár: a levélből kinyert adat először validálva a
+táblázatba kerül, és csak onnan – a felhasználó választására – a kalkulátorba.
+
+### A táblázat szerkezete
+
+**Fuvarajánlat-kérések** munkalap (egy egyszerű, egyféle rakományú kérés = egy sor):
+
+| Oszlop | Funkció | Mező | Típus |
+|---|---|---|---|
+| A | Rakomány (világoskék fejléc) | Darabszám | egész szám |
+| B | Rakomány | Hosszúság | szám, cm |
+| C | Rakomány | Szélesség | szám, cm |
+| D | Rakomány | Magasság | szám, cm |
+| E | Rakomány | Egység tömege | szám, kg |
+| F | Fuvardíj (világoszöld fejléc) | Felrakó irányítószám | szöveg |
+| G | Fuvardíj | Felrakó település | szöveg |
+| H | Fuvardíj | Lerakó irányítószám | szöveg |
+| I | Fuvardíj | Lerakó település | szöveg |
+| J | technikai kulcs (szürke) | Fuvarazonosító | szöveg – ne módosítsa |
+
+**Technikai adatok** munkalap: Fuvarazonosító, Gmail-üzenetazonosító, beérkezés és exportálás időpontja,
+feldolgozási állapot (*Feldolgozható* / *Ellenőrzendő* / *Hiányos* / *Külön feldolgozást igényel*), hiányzó és
+ellenőrzendő adatok, a levélből kinyert ország (csak előválasztás), megjegyzés.
+
+A két lapot a **fuvarazonosító** köti össze (`FK-` + a Gmail-üzenetazonosító hash-e; több tételnél `FK-…-1`,
+`FK-…-2`) – ez nem sorszám, így a lapok rendezése, szűrése után is helyes marad a kapcsolat. A munkalapokat,
+fejléceket, színeket és az irányítószám-oszlopok szövegformátumát az első exportálás hozza létre.
+
+### Exportálás és ellenőrzés
+
+- Egy Gmail-üzenet csak egyszer exportálható (Gmail-üzenetazonosító + fuvarazonosító); a duplikációt az AI-hívás
+  előtt ellenőrzi, így ismételt kattintás nem jár költséggel.
+- A darabszám pozitív egész, a méretek és az egységtömeg pozitív számok a kalkulátor tartományain belül.
+  Egyértelmű mértékegységet átvált (mm/dm/m → cm, g/dkg/t → kg); nem egyértelmű értéket („1,200”, „kb. 7 t”,
+  ismeretlen egység) nem találgat: a cella üres marad, és a technikai lap jelzi.
+- Egységtömeg ≠ össztömeg: ha csak össztömeg van, az egységtömeg csak ismert darabszámmal számolható
+  (össztömeg ÷ darab), és ilyenkor *ellenőrzendő*; az össztömeg sosem kerül az E oszlopba.
+- Az irányítószám szöveg (a kezdő nullák megmaradnak).
+- Több különböző rakománytétel: tételenként külön sor, összevonás nélkül; több fel-/lerakóhely: a technikai lapon
+  jelölve – mindkét esetben *Külön feldolgozást igényel*.
+- Hiba (AI, Gmail, Sheets API) esetén magyar nyelvű üzenet, az alkalmazás nem omlik össze.
+
+### Betöltés a kalkulátorba
+
+A *Google Sheets – Beérkezett fuvarajánlat-kérések* szakaszban: **📄 Google Sheets megnyitása**,
+**🔄 Táblázat frissítése**, a mentett kérések táblázata (egy sor kijelölése azonnal betölt), vagy a lenyíló lista +
+**⬇️ Betöltés a kalkulátorba**. Az adatok közvetlenül a táblázatból jönnek (új AI-hívás nélkül; a táblázatban
+kézzel javított érték is érvényes):
+
+- A–E → a Rakomány fül meglévő rakománycsoport-mezői (darab, hossz, szélesség, magasság, egységtömeg) – a
+  csoport cseréje, mintha kézzel töltötték volna ki; a meglévő rakományszámítás azonnal lefut.
+- F–I → a Fuvardíj fül irányítószám- és településmezői; az országot a meglévő Google-felismerés adja (a település
+  nevével szűrve). Ha nem egyértelmű, a felhasználó erősíti meg.
+- A táblázatban nem szereplő **halmozhatóságot és forgathatóságot** a program nem feltételezi: megerősítést kér.
+  A **✅ Megerősítés és számítás** a meglévő függvényekkel számol (párhuzamos rakomány- és távolságszámítás →
+  km-alapú díj → ajánlattervezet).
+
+### Beállítás (Google Cloud + Streamlit Secrets)
+
+1. **Google Cloud Console** → a meglévő projekt → *APIs & Services → Library* → **Google Sheets API** → *Enable*.
+2. *IAM & Admin → Service accounts → Create service account* (pl. `fuvar-sheets`); szerepkör nem kell.
+   A fiók → *Keys → Add key → Create new key → JSON* – a letöltött fájlt biztonságosan kezelje, ne tegye a repóba.
+3. Hozzon létre egy Google Sheets-táblázatot (pl. „Fuvarajánlat-kérések”), és a **Megosztás** gombbal ossza meg a
+   szolgáltatásfiók `client_email` címével **Szerkesztő** joggal. A táblázat azonosítója az URL-ben a `/d/` és az
+   `/edit` közötti rész.
+4. **Streamlit Community Cloud** → az app → *Settings → Secrets* (helyben `.streamlit/secrets.toml`), a meglévő
+   `ANTHROPIC_API_KEY`, `GOOGLE_MAPS_API_KEY` és `[gmail]` mellé:
+
+   ```toml
+   [sheets]
+   spreadsheet_id = "<a táblázat azonosítója>"
+   engedelyezett_cimek = ["<a fuvarszervező Gmail-címe>"]   # ajánlott
+
+   [gcp_service_account]
+   # a JSON-kulcsfájl összes mezője, változatlanul (type, project_id, private_key_id, private_key,
+   # client_email, client_id, token_uri …); a private_key sortöréseit "\n" formában
+   ```
+
+5. *Save* → az app újraindul. Az AI-fülön a Gmail-mód alatt megjelenik az exportálás és a Sheets-szakasz.
+
+A Gmail-jogosultság változatlan (`gmail.readonly`, felhasználónként). A Sheets-hozzáférés az alkalmazás
+szolgáltatásfiókjáé, és csak a vele megosztott táblázatra terjed ki (`spreadsheets` hatókör). A táblázat üzleti
+adatot tartalmaz, ezért a szakasz csak csatlakoztatott Gmail-fiókkal érhető el; az `engedelyezett_cimek` megadásával
+ez tovább szűkíthető. Kulcs, token vagy titok nem kerül a GitHubra (`.gitignore`: `.streamlit/secrets.toml`).
+
+### Automatikus háttérfeldolgozás (előkészítve)
+
+A `hatter_feldolgozas.py` Streamlit nélkül futtatható: egy kör lekéri a legutóbbi leveleket, a felismert
+fuvarajánlat-kéréseket ugyanazzal a kóddal exportálja, mint a felület, és a már exportáltakat kihagyja (idempotens).
+Parancs: `python -m hatter_feldolgozas`; a titkok környezeti változókból jönnek (lásd a modul fejlécét).
+
+Javasolt üzemeltetés, ha az app nincs megnyitva:
+
+- **Egyszerű, ajánlott:** **Cloud Run Job** (ez a repó konténerként) + **Cloud Scheduler** 5–10 percenként; a
+  titkok a **Secret Managerben**.
+- **Valós idejű:** Gmail `users.watch` → **Pub/Sub** téma (a `gmail-api-push@system.gserviceaccount.com`
+  publikálhat) → push-előfizetés egy **Cloud Run** szolgáltatásra, amely értesítésenként egy kört futtat; a
+  `watch` 7 naponta lejár, napi Cloud Scheduler-hívással kell megújítani.
+
+Előfeltétel mindkettőhöz: a postafiók **offline (frissítő) tokenje** a Secret Managerben. Figyelem: amíg az OAuth
+hozzájárulási képernyő *Testing* állapotú, a frissítő token 7 nap után lejár; tartós működéshez az alkalmazást
+*In production* állapotba kell tenni (a `gmail.readonly` korlátozott hatókör – saját/belső használatra ez
+ellenőrzés nélkül is működik, figyelmeztető képernyővel; Google Workspace-en *Internal* típus javasolt).
 
 ## Tesztek
 
@@ -205,6 +311,9 @@ A tároló közvetlenül telepíthető: **Create app** → tároló, `main` ág,
 | `email_schema.py` | Kinyert fuvarigény adatszerkezete (érték / megbízhatóság / megjegyzés) |
 | `email_samples.py` | Mintalevelek és rögzített eredményük (teszt üzemmód, tesztek) |
 | `email_extraction.py` | AI-hívás (Anthropic/Claude), séma, gyorsítótár, hibakezelés |
+| `sheets_client.py` | Google Sheets API: `SheetsKonfig`, `konfig_betoltese`, `munkamenet` (szolgáltatásfiók), `SheetsKliens` (`elokeszites`, `fo_sorok`, `tech_sorok`, `hozzaadas`) |
+| `sheets_export.py` | Gmail → AI → validálás → táblázat: `fuvar_azonosito`, `egysegtomeg`, `export_osszeallitasa`, `level_exportalasa`, `exportalt_azonositok`, `sorok_osszekapcsolasa`, `betoltendo` |
+| `hatter_feldolgozas.py` | Háttérfeldolgozás (Cloud Run / Scheduler / Pub/Sub előkészítés): `feldolgozasi_kor`, `kornyezetbol_futtatas`, `main` |
 | `ai_adat_validacio.py` | Az AI-adatok központi validálása és típuskonverziója: számmezők (tartománnyal), logikai és felsorolt mezők; érvénytelen érték → hiányzó + magyar hibaüzenet, önkényes alapérték nélkül |
 | `email_mapping.py` | Kitöltési terv: a jóváhagyott adatlap → a kalkulátor mezői (Streamlit-független) |
 | `gmail_oauth.py` | OAuth 2.0 + PKCE: `FuggoKeresTar` (state), `engedelyezesi_url`, `kod_csere`, `frissites`, `visszavonas`, `Token`, `OAuthKonfig` |
