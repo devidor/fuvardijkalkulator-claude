@@ -57,6 +57,8 @@ class KinyertMezo:
         except ValueError:
             bizonyossag = Bizonyossag.HIANYZIK
         ertek = d.get("ertek")
+        if isinstance(ertek, str) and not ertek.strip():
+            ertek = None  # a szigorú sémában a hiányzó érték üres szöveg
         if ertek is None:
             bizonyossag = Bizonyossag.HIANYZIK
         return cls(ertek=ertek, bizonyossag=bizonyossag, megjegyzes=(d.get("megjegyzes") or "").strip())

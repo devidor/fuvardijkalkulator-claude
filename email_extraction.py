@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -34,10 +36,16 @@ except ImportError:  # a csomag hiányában az app a teszt üzemmóddal még has
     ANTHROPIC_ELERHETO = False
 
 
-def _mezo_sema(tipus: str, ertekek: Optional[list[str]] = None) -> dict:
-    ertek = {"type": [tipus, "null"]}
+def _mezo_sema(ertekek: Optional[list[str]] = None) -> dict:
+    """Egy kinyert mező: {ertek, bizonyossag, megjegyzes}.
+
+    Szigorú (strict) eszközhasználathoz minden érték szöveg (a hiányzó érték ""), így a sémában nincs
+    típusunió; a számokat, az igen/nem értékeket és a mértékegységeket a központi validáló
+    (`ai_adat_validacio`) alakítja át és ellenőrzi.
+    """
+    ertek = {"type": "string"}
     if ertekek:
-        ertek["enum"] = [*ertekek, None]
+        ertek["enum"] = [*ertekek, ""]
     return {
         "type": "object",
         "properties": {
@@ -45,14 +53,15 @@ def _mezo_sema(tipus: str, ertekek: Optional[list[str]] = None) -> dict:
             "bizonyossag": {"type": "string", "enum": ["biztos", "bizonytalan", "hianyzik"]},
             "megjegyzes": {"type": "string"},
         },
-        "required": ["ertek", "bizonyossag"],
+        "required": ["ertek", "bizonyossag", "megjegyzes"],
+        "additionalProperties": False,
     }
 
 
-_SZOVEG_MEZO = _mezo_sema("string")
-_SZAM_MEZO = _mezo_sema("number")
-_EGESZ_MEZO = _mezo_sema("integer")
-_LOGIKAI_MEZO = _mezo_sema("boolean")
+_SZOVEG_MEZO = _mezo_sema()
+_SZAM_MEZO = _mezo_sema()  # szám szövegként, pl. "120" vagy "1200,5"
+_EGESZ_MEZO = _mezo_sema()
+_LOGIKAI_MEZO = _mezo_sema(["igen", "nem"])
 
 _TETEL_SEMA = {
     "type": "object",
@@ -65,18 +74,22 @@ _TETEL_SEMA = {
         "suly_kg": _SZAM_MEZO,
         "halmozhato": _LOGIKAI_MEZO,
         "halmozasi_szint": _EGESZ_MEZO,
-        "raklaptipus": _mezo_sema("string", ["EUR", "ipari", "fél", "egyedi"]),
-        "suly_megadas": _mezo_sema("string", ["egyseg", "ossz"]),
+        "raklaptipus": _mezo_sema(["EUR", "ipari", "fél", "egyedi"]),
+        "suly_megadas": _mezo_sema(["egyseg", "ossz"]),
         "ossz_suly_kg": _SZAM_MEZO,
         "forgathato": _LOGIKAI_MEZO,
     },
     "required": ["nev", "darab", "hossz_cm", "szelesseg_cm", "magassag_cm", "suly_kg", "halmozhato", "halmozasi_szint",
                  "raklaptipus", "suly_megadas", "ossz_suly_kg", "forgathato"],
+    "additionalProperties": False,
 }
 
 FUVARIGENY_ESZKOZ = {
     "name": "fuvarigeny_rogzitese",
     "description": "Az e-mailből kinyert fuvarigény strukturált rögzítése a megadott séma szerint.",
+    # Szigorú eszközhasználat: az API garantálja, hogy a bemenet megfelel a sémának (nincs kiszivárgó
+    # „<parameter …>” jelölés vagy hiányzó szerkezet). Elutasítás esetén egyszer nem szigorúan próbáljuk újra.
+    "strict": True,
     "input_schema": {
         "type": "object",
         "properties": {
@@ -98,9 +111,9 @@ FUVARIGENY_ESZKOZ = {
             "kapcsolattarto_telefon": _SZOVEG_MEZO,
             "hivatkozasi_szam": _SZOVEG_MEZO,
             "valaszadasi_hatarido": _SZOVEG_MEZO,
-            "szolgaltatas": _mezo_sema("string", ["FTL", "LTL"]),
-            "penznem": _mezo_sema("string", ["EUR", "HUF"]),
-            "potkocsi_tipus": _mezo_sema("string", ["normál", "semi-mega", "mega", "hűtős"]),
+            "szolgaltatas": _mezo_sema(["FTL", "LTL"]),
+            "penznem": _mezo_sema(["EUR", "HUF"]),
+            "potkocsi_tipus": _mezo_sema(["normál", "semi-mega", "mega", "hűtős"]),
             "felrako_helyek_szama": _EGESZ_MEZO,
             "lerako_helyek_szama": _EGESZ_MEZO,
             "ugyfel_celar": _SZOVEG_MEZO,
@@ -116,6 +129,7 @@ FUVARIGENY_ESZKOZ = {
             "szolgaltatas", "penznem", "potkocsi_tipus", "felrako_helyek_szama", "lerako_helyek_szama",
             "ugyfel_celar", "kulonleges_igenyek", "tetelek", "altalanos_megjegyzesek",
         ],
+        "additionalProperties": False,
     },
 }
 
@@ -127,7 +141,9 @@ adatot rögzíts. Szigorúan kövesd ezeket a szabályokat:
 1. Kizárólag azt rögzítsd, ami a szövegben ténylegesen szerepel, vagy abból egyértelmű, \
    egyszerű számítással következik (pl. darabszám × egységsúly, vagy összsúly ÷ darabszám). \
    Soha ne találj ki hiányzó adatot – se címet, se dátumot, se méretet, se árumegnevezést.
-2. Ha egy mező nincs megadva a levélben, az `ertek` legyen null és a `bizonyossag` "hianyzik".
+2. Ha egy mező nincs megadva a levélben, az `ertek` legyen üres szöveg ("") és a `bizonyossag` "hianyzik". \
+   Minden `ertek` szöveg: számot csak számjegyekkel, mértékegység nélkül írj (pl. "120", "1200,5"); \
+   igen/nem jellegű mezőnél "igen" vagy "nem". A `megjegyzes` lehet üres szöveg.
 3. Ha egy adat többféleképpen értelmezhető, pontatlan (pl. "jövő héten", "kb. 10 raklap") vagy \
    ellentmondásos, a `bizonyossag` legyen "bizonytalan", és a `megjegyzes` mezőben írd le röviden \
    (magyarul), miért bizonytalan.
@@ -138,7 +154,7 @@ adatot rögzíts. Szigorúan kövesd ezeket a szabályokat:
 6. Minden különböző méretű/tömegű/halmozhatóságú rakománycsoportot külön tételként vegyél fel a \
    `tetelek` listában, a megadott mezősorrendben: darabszám, hosszúság, szélesség, magasság, \
    tömeg, halmozhatóság.
-7. A `halmozhato` csak akkor legyen igaz/hamis, ha a levél kifejezetten utal rá (pl. "halmozható", \
+7. A `halmozhato` csak akkor legyen "igen"/"nem", ha a levél kifejezetten utal rá (pl. "halmozható", \
    "nem halmozható", "kettesével rakható"); egyébként "hianyzik". A `halmozasi_szint` a megadott \
    maximális egymásra rakható egységszám (pl. "kettesével halmozható" → 2, "nem halmozható" → 1); \
    ha nincs megadva, "hianyzik".
@@ -228,20 +244,37 @@ def api_hiba_szovege(exc: "anthropic.APIStatusError") -> str:
     return szoveg
 
 
+def _szigoru_sema_elutasitva(exc: Exception) -> bool:
+    """Az API a szigorú sémát (méret / szerkezet miatt) utasította el – nem a kérés többi része."""
+    if not isinstance(exc, anthropic.BadRequestError):
+        return False
+    szoveg = api_hiba_szovege(exc).lower()
+    return any(szo in szoveg for szo in ("strict", "schema", "grammar", "too complex", "input_schema"))
+
+
 def _hivja_a_modellt(szoveg: str, api_kulcs: str, modell: str) -> dict:
     client = anthropic.Anthropic(api_key=api_kulcs)
+    keres = dict(
+        model=modell,
+        max_tokens=MAX_TOKENS,
+        # A claude-sonnet-5-5 nem fogad el temperature-t és kényszerített tool_choice-t
+        # ("tool"/"any") – mindkettő HTTP 400. Az eszközhívást a rendszerprompt írja elő; a szigorú
+        # (strict) séma garantálja a bemenet szerkezetét.
+        output_config={"effort": EFFORT},
+        system=RENDSZERUZENET,
+        tools=[FUVARIGENY_ESZKOZ],
+        tool_choice={"type": "auto"},
+        messages=[{"role": "user", "content": szoveg}],
+    )
     try:
-        valasz = client.messages.create(
-            model=modell,
-            max_tokens=MAX_TOKENS,
-            # A claude-sonnet-5-5 nem fogad el temperature-t és kényszerített tool_choice-t
-            # ("tool"/"any") – mindkettő HTTP 400. Az eszközhívást a rendszerprompt írja elő.
-            output_config={"effort": EFFORT},
-            system=RENDSZERUZENET,
-            tools=[FUVARIGENY_ESZKOZ],
-            tool_choice={"type": "auto"},
-            messages=[{"role": "user", "content": szoveg}],
-        )
+        try:
+            valasz = client.messages.create(**keres)
+        except anthropic.BadRequestError as exc:
+            if not _szigoru_sema_elutasitva(exc):
+                raise
+            NAPLO.warning("A szigorú eszközsémát az API elutasította – újrapróbálás szigorú mód nélkül.")
+            keres["tools"] = [{k: v for k, v in FUVARIGENY_ESZKOZ.items() if k != "strict"}]
+            valasz = client.messages.create(**keres)
     except anthropic.AuthenticationError as exc:
         raise KinyerasiHiba("Érvénytelen API-kulcs – ellenőrizze az ANTHROPIC_API_KEY beállítást.") from exc
     except anthropic.RateLimitError as exc:
@@ -262,6 +295,21 @@ def _hivja_a_modellt(szoveg: str, api_kulcs: str, modell: str) -> dict:
 
 
 _LISTA_MEZOK = ("tetelek", "kulonleges_igenyek", "altalanos_megjegyzesek")
+NAPLO = logging.getLogger("fuvar_kalkulator.ai")
+
+# Élő hiba: a modell a mezőobjektum helyett a belső eszközhívás-jelölést írta az értékbe
+# (pl. „<parameter name="ertek">2111”). Ezt felismerjük, és mezőobjektummá alakítjuk.
+_PARAMETER = re.compile(r'<parameter\s+name="(\w+)"\s*>(.*?)(?=</parameter>|<parameter\s|$)', re.S)
+
+
+def _parameter_jeloles_kibontasa(ertek):
+    if not isinstance(ertek, str) or "<parameter" not in ertek:
+        return ertek
+    talalat = {nev: tartalom.strip() for nev, tartalom in _PARAMETER.findall(ertek)}
+    if "ertek" not in talalat:
+        return ertek  # nem értelmezhető – a validáló érvénytelennek veszi
+    return {"ertek": talalat["ertek"], "bizonyossag": "bizonytalan",
+            "megjegyzes": "az AI válasza formátumhibás volt (javítva) – ellenőrizze"}
 
 
 def _json_szovegbol(ertek):
@@ -281,7 +329,7 @@ def valasz_normalizalasa(nyers) -> dict:
         raise KinyerasiHiba("A modell válasza nem a várt szerkezetű (nem objektum).")
     kimenet = {}
     for kulcs, ertek in nyers.items():
-        ertek = _json_szovegbol(ertek)
+        ertek = _parameter_jeloles_kibontasa(_json_szovegbol(ertek))
         if kulcs in _LISTA_MEZOK:
             if ertek is None or ertek == "":
                 ertek = []
@@ -289,7 +337,8 @@ def valasz_normalizalasa(nyers) -> dict:
                 ertek = [ertek]
             if kulcs == "tetelek":
                 ertek = [_json_szovegbol(t) for t in ertek]
-                ertek = [{k: _json_szovegbol(v) for k, v in t.items()} for t in ertek if isinstance(t, dict)]
+                ertek = [{k: _parameter_jeloles_kibontasa(_json_szovegbol(v)) for k, v in t.items()}
+                         for t in ertek if isinstance(t, dict)]
         kimenet[kulcs] = ertek
     return kimenet
 

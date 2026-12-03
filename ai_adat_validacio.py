@@ -201,11 +201,16 @@ def felsorolt_mezo(mezo: KinyertMezo, cimke: str, ertekek: tuple[str, ...]) -> t
     if mezo.ertek is None or mezo.bizonyossag == Bizonyossag.HIANYZIK or not str(mezo.ertek).strip():
         return KinyertMezo(None, Bizonyossag.HIANYZIK, mezo.megjegyzes), None
     s = str(mezo.ertek).strip()
+    if _JELOLES.search(s):
+        return _hibas(mezo.ertek, "formázási jelölést tartalmaz"), f"{cimke}: érvénytelen érték (formázási jelölés)"
     talalat = next((e for e in ertekek if e.lower() == s.lower()), None)
     if talalat is None:
         ok = "nem elfogadott érték"
         return _hibas(mezo.ertek, ok), f"{cimke}: érvénytelen érték („{_rovid(mezo.ertek)}”, elfogadott: {', '.join(ertekek)})"
     return KinyertMezo(talalat, mezo.bizonyossag, mezo.megjegyzes), None
+
+
+_JELOLES = re.compile(r"<\s*/?\s*[A-Za-z][^>]*>")
 
 
 def szoveg_mezo(mezo: KinyertMezo) -> KinyertMezo:
@@ -215,6 +220,8 @@ def szoveg_mezo(mezo: KinyertMezo) -> KinyertMezo:
         return KinyertMezo(None, Bizonyossag.HIANYZIK, mezo.megjegyzes)
     if isinstance(mezo.ertek, (dict, list, tuple)):
         return _hibas(mezo.ertek, "összetett érték szöveg helyett")
+    if _JELOLES.search(str(mezo.ertek)):  # pl. kiszivárgott „<parameter …>” – soha nem kerülhet adatként tovább
+        return _hibas(mezo.ertek, "formázási jelölést tartalmaz")
     s = str(mezo.ertek).strip()
     if not s:
         return KinyertMezo(None, Bizonyossag.HIANYZIK, mezo.megjegyzes)

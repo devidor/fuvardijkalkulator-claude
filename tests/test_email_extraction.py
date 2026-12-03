@@ -73,7 +73,7 @@ def test_eszkoz_sema_tetel_mezosorrendje():
     for mezo in ("megbizo_ceg", "hivatkozasi_szam", "szolgaltatas", "penznem", "potkocsi_tipus",
                  "felrako_helyek_szama", "ugyfel_celar", "kulonleges_igenyek"):
         assert mezo in tulajdonsagok, mezo
-    assert tulajdonsagok["szolgaltatas"]["properties"]["ertek"]["enum"] == ["FTL", "LTL", None]
+    assert tulajdonsagok["szolgaltatas"]["properties"]["ertek"]["enum"] == ["FTL", "LTL", ""]
     assert set(ee.FUVARIGENY_ESZKOZ["input_schema"]["required"]) == set(tulajdonsagok)
 
 
@@ -266,3 +266,114 @@ def test_feldolgozhatatlan_valasz_nem_kerul_gyorsitotarba(monkeypatch):
         with pytest.raises(ee.KinyerasiHiba):
             ee.fuvarigeny_kinyerese("Ugyanaz a szöveg.", api_kulcs="hamis")
     assert hivasok["n"] == 2 and not ee._GYORSITOTAR
+
+
+# --- Szigorú séma és kiszivárgott jelölés („<parameter name="ertek">2111” a táblázatban) -------------------
+
+def _bejar(sema, ut="$"):
+    if sema.get("type") == "object":
+        assert sema.get("additionalProperties") is False, ut
+        assert set(sema["required"]) == set(sema["properties"]), ut
+        for nev, al in sema["properties"].items():
+            _bejar(al, f"{ut}.{nev}")
+    elif sema.get("type") == "array":
+        _bejar(sema["items"], f"{ut}[]")
+    else:
+        assert isinstance(sema.get("type"), str), (ut, sema)  # nincs típusunió
+
+
+def test_szigoru_sema_megfelel_a_strict_kovetelmenyeknek():
+    assert ee.FUVARIGENY_ESZKOZ["strict"] is True
+    _bejar(ee.FUVARIGENY_ESZKOZ["input_schema"])
+    tetel = ee._TETEL_SEMA["properties"]
+    assert tetel["darab"]["properties"]["ertek"] == {"type": "string"}
+    assert tetel["halmozhato"]["properties"]["ertek"]["enum"] == ["igen", "nem", ""]
+
+
+def test_szoveges_ertekek_a_validalas_utan_tipushelyesek(monkeypatch):
+    valasz = {"felrakas_irsz": {"ertek": "2111", "bizonyossag": "biztos", "megjegyzes": ""},
+              "felrakas_hely": {"ertek": "Szada", "bizonyossag": "biztos", "megjegyzes": ""},
+              "felrako_helyek_szama": {"ertek": "1", "bizonyossag": "biztos", "megjegyzes": ""},
+              "penznem": {"ertek": "", "bizonyossag": "hianyzik", "megjegyzes": ""},
+              "tetelek": [{"darab": {"ertek": "12", "bizonyossag": "biztos", "megjegyzes": ""},
+                           "hossz_cm": {"ertek": "120", "bizonyossag": "biztos", "megjegyzes": ""},
+                           "halmozhato": {"ertek": "nem", "bizonyossag": "biztos", "megjegyzes": ""},
+                           "forgathato": {"ertek": "", "bizonyossag": "hianyzik", "megjegyzes": ""}}]}
+    monkeypatch.setattr(ee, "_hivja_a_modellt", lambda *a: valasz)
+    ee._GYORSITOTAR.clear()
+    e = ee.fuvarigeny_kinyerese("Szada → Halle, szöveges értékek.", api_kulcs="hamis")
+    a, t = e.adat, e.adat.tetelek[0]
+    assert a.felrakas_irsz.ertek == "2111" and a.felrako_helyek_szama.ertek == 1 and not a.penznem.ismert
+    assert t.darab.ertek == 12 and t.hossz_cm.ertek == 120.0 and t.halmozhato.ertek is False
+    assert not t.forgathato.ismert and e.adathibak == []
+
+
+def test_kiszivargott_parameter_jeloles_javitva_es_ellenorzendo(monkeypatch):
+    valasz = {"felrakas_irsz": '<parameter name="ertek">2111',
+              "felrakas_hely": '<parameter name="ertek">Szada</parameter><parameter name="bizonyossag">biztos',
+              "lerakas_irsz": '<parameter name="ertek">33790',
+              "lerakas_hely": '<parameter name="ertek">Halle (Westfalen)',
+              "tetelek": [{"darab": '<parameter name="ertek">12', "hossz_cm": "<valami>120</valami>"}]}
+    monkeypatch.setattr(ee, "_hivja_a_modellt", lambda *a: valasz)
+    ee._GYORSITOTAR.clear()
+    a = ee.fuvarigeny_kinyerese("Élő hiba: kiszivárgott jelölés.", api_kulcs="hamis").adat
+    assert (a.felrakas_irsz.ertek, a.felrakas_hely.ertek, a.lerakas_irsz.ertek, a.lerakas_hely.ertek) == (
+        "2111", "Szada", "33790", "Halle (Westfalen)")
+    assert a.felrakas_irsz.bizonyossag.value == "bizonytalan"
+    assert a.tetelek[0].darab.ertek == 12
+    assert a.tetelek[0].hossz_cm.ertek is None  # ismeretlen jelölés → érvénytelen, nem kerül tovább
+    for m in (a.felrakas_irsz, a.lerakas_hely):
+        assert "<" not in str(m.ertek)
+
+
+def test_jeloles_soha_nem_kerul_a_tablazatba():
+    import sheets_export as sx
+    from email_schema import FuvarIgenyAdat
+    adat = FuvarIgenyAdat.from_dict({"felrakas_irsz": {"ertek": '<parameter name="x">2111', "bizonyossag": "biztos"},
+                                     "lerakas_hely": "<b>Halle</b>"})
+    e = sx.export_osszeallitasa(adat, "m")
+    assert all("<" not in str(c) for sor in e.fo_sorok for c in sor)
+    assert "felrakó irányítószám" in e.hianyzo
+
+
+def test_szigoru_sema_elutasitasa_eseten_ujraprobalas_strict_nelkul(monkeypatch):
+    import httpx
+    hivasok = []
+
+    class Kliens:
+        def __init__(self, api_key):
+            self.messages = self
+
+        def create(self, **kw):
+            hivasok.append(kw["tools"][0].get("strict"))
+            if len(hivasok) == 1:
+                valasz = httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+                raise ee.anthropic.BadRequestError("hiba", response=valasz, body={"type": "error", "error": {
+                    "type": "invalid_request_error", "message": "tools.0: strict schema is too complex"}})
+            v = type("V", (), {"stop_reason": "tool_use"})()
+            v.content = [type("B", (), {"type": "tool_use", "name": ee.FUVARIGENY_ESZKOZ["name"], "input": {"x": 1}})()]
+            return v
+
+    monkeypatch.setattr(ee.anthropic, "Anthropic", Kliens)
+    assert ee._hivja_a_modellt("levél", "kulcs", ee.MODELL) == {"x": 1}
+    assert hivasok == [True, None]
+
+
+def test_mas_400_hiba_nem_probal_ujra(monkeypatch):
+    import httpx
+    hivasok = []
+
+    class Kliens:
+        def __init__(self, api_key):
+            self.messages = self
+
+        def create(self, **kw):
+            hivasok.append(1)
+            valasz = httpx.Response(400, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
+            raise ee.anthropic.BadRequestError("hiba", response=valasz, body={"type": "error", "error": {
+                "type": "invalid_request_error", "message": "Your credit balance is too low."}})
+
+    monkeypatch.setattr(ee.anthropic, "Anthropic", Kliens)
+    with pytest.raises(ee.KinyerasiHiba, match="credit balance"):
+        ee._hivja_a_modellt("levél", "kulcs", ee.MODELL)
+    assert len(hivasok) == 1
