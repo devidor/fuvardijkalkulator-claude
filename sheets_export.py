@@ -18,6 +18,10 @@ Szabályok
 from __future__ import annotations
 
 import hashlib
+import queue
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -175,11 +179,30 @@ class ExportEredmeny:
     potolt_tech: bool = False
 
 
-def exportalt_azonositok(kliens: sc.SheetsKliens) -> tuple[set[str], set[str]]:
-    """(exportált Gmail-üzenetazonosítók a technikai lapon, fuvarazonosítók a fő lapon)."""
-    uzenetek = {str(s[1]) for s in kliens.tech_sorok() if len(s) > 1 and s[1]}
-    fuvarok = {"-".join(str(s[9]).strip().split("-")[:2]) for s in kliens.fo_sorok() if len(s) > 9 and s[9]}
+def allapot_index(fo: list[list], tech: list[list]) -> tuple[dict[str, str], set[str]]:
+    """({Gmail-üzenetazonosító: feldolgozási állapot}, {a fő lapon szereplő alap-fuvarazonosítók})."""
+    uzenetek: dict[str, str] = {}
+    for s in tech:
+        if len(s) > 1 and s[1]:
+            uzenetek.setdefault(str(s[1]), str(s[4]) if len(s) > 4 else "")
+    fuvarok = {"-".join(str(s[9]).strip().split("-")[:2]) for s in fo if len(s) > 9 and s[9]}
     return uzenetek, fuvarok
+
+
+def exportalt_azonositok(kliens: sc.SheetsKliens) -> tuple[set[str], set[str]]:
+    """(exportált Gmail-üzenetazonosítók a technikai lapon, fuvarazonosítók a fő lapon) – egyetlen olvasással."""
+    uzenetek, fuvarok = allapot_index(*kliens.mindket_lap())
+    return set(uzenetek), fuvarok
+
+
+def _irasa(kliens: sc.SheetsKliens, export: "Export", fo_megvan: bool) -> bool:
+    """A sorok atomikus írása; ha a fő sor már megvan (korábban félbeszakadt exportálás), csak a technikai
+    sort pótolja. Visszaadja, hogy pótlás történt-e."""
+    if fo_megvan:
+        kliens.atomikus_hozzaadas([], export.tech_sorok)
+        return True
+    kliens.atomikus_hozzaadas(export.fo_sorok, export.tech_sorok)
+    return False
 
 
 def level_exportalasa(gmail_token: str, uzenet_id: str, kliens: sc.SheetsKliens,
@@ -200,12 +223,128 @@ def level_exportalasa(gmail_token: str, uzenet_id: str, kliens: sc.SheetsKliens,
         raise ExportHiba("A levélnek nincs feldolgozható szöveges tartalma (pl. csak melléklet).")
     eredmeny = kinyero(gc.ai_bemenet(level))  # csak a tárgy és a szöveges törzs – adatként
     export = export_osszeallitasa(eredmeny.adat, uzenet_id, _datum_iso(level.datum), most)
-    if fid in fuvarok:  # a fő sor már megvan (pl. korábban félbeszakadt exportálás) → csak a technikai sor pótlása
-        kliens.hozzaadas(sc.TECH_LAP, export.tech_sorok)
-        return ExportEredmeny(fid, duplikalt=True, export=export, potolt_tech=True)
-    kliens.hozzaadas(sc.FO_LAP, export.fo_sorok)
-    kliens.hozzaadas(sc.TECH_LAP, export.tech_sorok)
-    return ExportEredmeny(fid, export=export)
+    potolt = _irasa(kliens, export, fid in fuvarok)
+    return ExportEredmeny(fid, duplikalt=potolt, export=export, potolt_tech=potolt)
+
+
+# ---------------------------------------------------------------------------
+# Kötegelt, párhuzamos exportálás (a felhasználó által kiválasztott levelek)
+# ---------------------------------------------------------------------------
+
+# Egyszerre futó levél (Gmail-letöltés + AI-kinyerés); az írás a fő szálon, sorban. Alacsony Anthropic-szinten a
+# percenkénti tokenkorlát szűk, ezért óvatos az alapérték; az app-ban AI_PARHUZAMOS-sal állítható.
+PARHUZAMOS_FELDOLGOZAS = 3
+
+
+@dataclass
+class KotegEredmeny:
+    sikeres: list[ExportEredmeny] = field(default_factory=list)
+    duplikalt: list[str] = field(default_factory=list)  # már exportált Gmail-üzenetazonosítók (AI-hívás nélkül)
+    hibak: list[tuple[str, str]] = field(default_factory=list)  # (Gmail-üzenetazonosító, hibaüzenet)
+    meres: dict[str, float] = field(default_factory=dict)  # lépésenkénti összesített idő (s)
+    hivasok: dict[str, int] = field(default_factory=dict)
+    ujrahitelesites: bool = False
+
+    @property
+    def sorok(self) -> int:
+        return sum(len(e.export.fo_sorok) for e in self.sikeres if e.export and not e.potolt_tech)
+
+
+def kotegelt_exportalas(gmail_token: str, uzenet_idk: list[str], kliens: sc.SheetsKliens, kinyero: Callable,
+                        lekero: Callable = None, most: Optional[datetime] = None,
+                        max_parhuzamos: int = PARHUZAMOS_FELDOLGOZAS,
+                        visszajelzes: Optional[Callable[[int, int, str], None]] = None) -> KotegEredmeny:
+    """A kiválasztott levelek exportálása.
+
+    - A duplikációs indexet egyszer olvassa be (1 Sheets-hívás), és a már exportált leveleket az AI-hívás
+      előtt kihagyja.
+    - A levelek letöltése és AI-kinyerése egymástól független, ezért párhuzamosan fut (max_parhuzamos szálon);
+      a kinyerés módja, modellje és promptja változatlan, így a pontosság sem változik.
+    - Minden levél sorai egyetlen atomikus Sheets-írással kerülnek be, a fő szálon, sorban. Egy levél hibája
+      nem érinti a többit; a már beírt levelek ismételt exportáláskor duplikáció nélkül kimaradnak.
+    - `visszajelzes(kesz, osszes, szoveg)` a fő szálon hívódik (a felület folyamatjelzőjéhez).
+    """
+    lekero = lekero or gc.level_lekerese
+    e = KotegEredmeny()
+    meres: dict[str, float] = {"előkészítés és duplikációs ellenőrzés": 0.0, "Gmail-letöltés": 0.0,
+                               "AI-kinyerés": 0.0, "Google Sheets-írás": 0.0}
+    esemenyek: "queue.Queue[str]" = queue.Queue()
+    zar = threading.Lock()
+    kezdet = time.perf_counter()
+    jelez = visszajelzes or (lambda kesz, osszes, szoveg: None)
+
+    t = time.perf_counter()
+    jelez(0, len(uzenet_idk), "Google Sheets: duplikációk ellenőrzése…")
+    kliens.elokeszites()
+    uzenetek, fuvarok = exportalt_azonositok(kliens)
+    meres["előkészítés és duplikációs ellenőrzés"] += time.perf_counter() - t
+
+    feldolgozando = []
+    for uid in dict.fromkeys(uzenet_idk):  # a kijelölésben se legyen kétszer ugyanaz
+        (e.duplikalt.append(uid) if uid in uzenetek else feldolgozando.append(uid))
+    osszes = len(feldolgozando)
+    if not osszes:
+        jelez(0, 0, "Nincs új levél – a kiválasztottak már mind szerepelnek a táblázatban.")
+
+    def feldolgoz(uid: str):
+        rovid = fuvar_azonosito(uid)
+        esemenyek.put(f"{rovid}: levél letöltése a Gmailből…")
+        t0 = time.perf_counter()
+        level = lekero(gmail_token, uid)
+        t1 = time.perf_counter()
+        if not level.szoveg.strip():
+            raise ExportHiba("A levélnek nincs feldolgozható szöveges tartalma (pl. csak melléklet).")
+        esemenyek.put(f"{rovid}: AI-adatkinyerés…")
+        eredmeny = kinyero(gc.ai_bemenet(level))  # csak a tárgy és a szöveges törzs – adatként
+        t2 = time.perf_counter()
+        with zar:
+            meres["Gmail-letöltés"] += t1 - t0
+            meres["AI-kinyerés"] += t2 - t1
+        return export_osszeallitasa(eredmeny.adat, uid, _datum_iso(level.datum), most)
+
+    kesz = 0
+    if osszes:
+        with ThreadPoolExecutor(max_workers=max(1, min(max_parhuzamos, osszes)), thread_name_prefix="export") as vh:
+            jovok = {vh.submit(feldolgoz, uid): uid for uid in feldolgozando}
+            fuggo = set(jovok)
+            while fuggo:
+                elkeszult, fuggo = wait(fuggo, timeout=0.25, return_when=FIRST_COMPLETED)
+                while not esemenyek.empty():
+                    jelez(kesz, osszes, esemenyek.get_nowait())
+                for jovo in elkeszult:
+                    uid = jovok[jovo]
+                    kesz += 1
+                    try:
+                        export = jovo.result()
+                        jelez(kesz - 1, osszes, f"{export.fuvar_id}: írás a Google Sheets-be…")
+                        t = time.perf_counter()
+                        potolt = _irasa(kliens, export, export.fuvar_id in fuvarok)
+                        meres["Google Sheets-írás"] += time.perf_counter() - t
+                        uzenetek.add(uid)
+                        fuvarok.add(export.fuvar_id)
+                        e.sikeres.append(ExportEredmeny(export.fuvar_id, duplikalt=potolt, export=export,
+                                                        potolt_tech=potolt))
+                    except gc.GmailHiba as exc:
+                        e.hibak.append((uid, str(exc)))
+                        if exc.ujrahitelesites:  # lejárt/visszavont engedély: a többi levél sem menne
+                            e.ujrahitelesites = True
+                            for maradek in fuggo:
+                                maradek.cancel()
+                    except sc.SheetsHiba as exc:  # írási hiba: a többi levél írása is valószínűleg hibázna
+                        e.hibak.append((uid, f"Google Sheets: {exc}"))
+                        for maradek in fuggo:
+                            maradek.cancel()
+                    except Exception as exc:  # AI-, export- és váratlan hiba – csak ezt a levelet érinti
+                        e.hibak.append((uid, str(exc) or type(exc).__name__))
+                    jelez(kesz, osszes, f"Feldolgozva: {kesz}/{osszes}")
+                fuggo = {j for j in fuggo if not j.cancelled()}
+        for jovo, uid in jovok.items():
+            if jovo.cancelled():
+                e.hibak.append((uid, "nem dolgoztuk fel (a korábbi hiba miatt leállt)"))
+    meres["összesen"] = time.perf_counter() - kezdet
+    e.meres = meres
+    e.hivasok = {"Google Sheets": kliens.hivasok, "AI": len(feldolgozando)}
+    return e
 
 
 # ---------------------------------------------------------------------------

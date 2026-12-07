@@ -16,8 +16,7 @@ from email_schema import FuvarIgenyAdat
 from sheets_hamis import HamisSheets
 
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
-EXPORT = "📤 E-mail exportálása Google Sheets-be"
-LEKERES = "📥 Utolsó 10 e-mail lekérése"
+KERESES = "🔎 Levelek keresése"
 BETOLTES = "⬇️ Betöltés a kalkulátorba"
 MEGEROSITES = "✅ Megerősítés és számítás"
 FRISSITES = "🔄 Táblázat frissítése"
@@ -61,8 +60,10 @@ def kornyezet(monkeypatch):
     monkeypatch.setattr(go.FuggoKeresTar, "felhasznal", lambda self, state, most=None: "ellenorzo")
     monkeypatch.setattr(go, "kod_csere", lambda *a, **kw: go.Token("AT", time.time() + 3600, "RT"))
     monkeypatch.setattr(gc, "profil_cim", lambda token, **_: "fuvar@example.com")
-    monkeypatch.setattr(gc, "utolso_levelek", lambda token, db=10, **_: [
-        gc.LevelFej(i, "Ügyfél <u@example.com>", t, "", "", 6, ["ajánlatkérés", "raklap"]) for i, (t, _) in LEVELEK.items()])
+    monkeypatch.setattr(gc, "azonositok_lekerese", lambda token, q="", **_: gc.AzonositoLista(list(LEVELEK)))
+    monkeypatch.setattr(gc, "fejlecek_lekerese", lambda token, idk, **_: [
+        gc.LevelFej(i, "Ügyfél <u@example.com>", LEVELEK[i][0], "", "", 6, ["ajánlatkérés", "raklap"],
+                    erkezes_ms=1796630400000) for i in idk])
     monkeypatch.setattr(gc, "level_lekerese", lambda token, i, **_: gc.Level(
         i, "Ügyfél <u@example.com>", LEVELEK[i][0], "Tue, 01 Dec 2026 08:00:00 +0100", f"levéltörzs {i}"))
 
@@ -101,12 +102,15 @@ def indit(sheets=True, engedelyezett=None):
     at.query_params.update({"code": "kod", "state": "jo"})
     at = futtat(at)
     at.query_params.clear()
-    return kattint(at, LEKERES)
+    return kattint(at, KERESES)
 
 
-def exportal(at, uzenet_id):
-    at.selectbox(key="gmail_valasztott").set_value(uzenet_id)
-    return kattint(futtat(at), EXPORT)
+def exportal(at, *uzenet_idk):
+    """Kijelölés (a táblázat jelölőnégyzeteinek megfelelője) és a kiválasztott levelek exportálása."""
+    at.session_state["gmail_kijelolt"] = set(uzenet_idk)
+    at = futtat(at)
+    at.button(key="gmail_export_gomb").click()
+    return futtat(at)
 
 
 def test_sikeres_export_nem_tolti_ki_a_kalkulatort(kornyezet):
@@ -119,7 +123,7 @@ def test_sikeres_export_nem_tolti_ki_a_kalkulatort(kornyezet):
     assert tabla.tech()[0][1] == "m1" and tabla.tech()[0][4] == "Feldolgozható"
     assert kornyezet["ai"] == ["Tárgy: Ajánlatkérés Székesfehérvár – Wien\n\nlevéltörzs m1"]
     s = szoveg(at)
-    assert "Exportálva a Google Sheets-be" in s
+    assert "Exportálva: 1 levél, 1 táblázatsor." in s
     # Az AI-adatok nem kerültek a kalkulátor űrlapjaiba.
     ss = at.session_state
     assert ss["csoport_idk"] == csoportok
@@ -132,26 +136,28 @@ def test_sikeres_export_nem_tolti_ki_a_kalkulatort(kornyezet):
 def test_duplikalt_email_nem_exportalodik_ujra(kornyezet):
     at = exportal(exportal(indit(), "m1"), "m1")
     assert len(kornyezet["tabla"].fo()) == 1 and len(kornyezet["ai"]) == 1
-    assert "már szerepel a táblázatban" in szoveg(at)
+    assert "már szerepelt a táblázatban" in szoveg(at)
 
 
 def test_hianyos_export(kornyezet):
     at = exportal(indit(), "m3")
     sor = kornyezet["tabla"].fo()[0]
     assert sor[3] == "" and sor[4] == "" and kornyezet["tabla"].tech()[0][4] == "Hiányos"
-    assert "Hiányzó (üresen hagyott) adatok: magasság, egység tömege" in szoveg(at)
+    eredmeny = at.session_state["gmail_export_eredmeny"]["sikeres"][0]
+    assert eredmeny[1] == "Hiányos" and eredmeny[4] == "magasság; egység tömege"
 
 
 def test_sheets_api_hiba_uzenet_nem_osszeomlas(kornyezet):
-    kornyezet["tabla"].hiba = 403
-    at = exportal(indit(), "m1")
-    assert "Az exportálás nem sikerült" in szoveg(at) and "ossza meg" in szoveg(at)
+    at = indit()
+    kornyezet["tabla"].hiba = 403  # a keresés után válik elérhetetlenné a táblázat
+    at = exportal(at, "m1")
+    assert "Az exportálás nem indult el" in szoveg(at) and "ossza meg" in szoveg(at)
     assert "gmail_token" in at.session_state
 
 
 def test_beallitas_nelkul_az_export_tiltva(kornyezet):
     at = indit(sheets=False)
-    gomb = at.button[[x.label for x in at.button].index(EXPORT)]
+    gomb = at.button(key="gmail_export_gomb")
     assert gomb.disabled and "Google Sheets-integráció nincs beállítva" in szoveg(at)
 
 

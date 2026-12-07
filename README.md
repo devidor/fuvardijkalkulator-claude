@@ -124,12 +124,21 @@ jóváhagyásra/szerkesztésre várnak, mielőtt a kalkulátorba kerülnek.
 1. AI e-mail-feldolgozás fül → *E-mail forrása*: **📬 Gmail-fiókból** (a kézi beillesztés továbbra is elérhető).
 2. **🔗 Gmail-fiók csatlakoztatása** – a Google bejelentkezése új lapon nyílik meg; a hozzájárulás után abban a
    lapban folytassa. Megjelenik a csatlakoztatott Gmail-cím.
-3. **📥 Utolsó 10 e-mail lekérése** – táblázat a beérkezett levelekről; a valószínű fuvarajánlat-kérések
-   ✅ jelet kapnak, és közülük az első előre ki van választva.
-4. **📤 E-mail exportálása Google Sheets-be** – a meglévő AI-modul (Claude) kinyeri és ellenőrzi az adatokat, és a
-   táblázatba menti őket (lásd [Google Sheets-integráció](#google-sheets-integráció)). A kalkulátor űrlapjai ekkor
-   még nem változnak.
-5. **Google Sheets – Beérkezett fuvarajánlat-kérések**: sor kiválasztása → betöltés a Rakomány és a Fuvardíj fülre →
+3. **Dátumszűrés** – *Ma*, *Tegnap*, *Utolsó 7 nap*, *Utolsó 30 nap*, *Összes levél* vagy *Egyéni* (kezdő és
+   befejező dátum) → **🔎 Levelek keresése**. A szűrés a Gmail-lekérdezésben történik (magyar idő szerint), nem a
+   letöltés után; a postafiók összes beérkező levele elérhető, 50-es oldalakra bontva (a lista csak a fejléceket
+   tölti le, egy szűrésre legfeljebb 5000 találat).
+4. **Találatok / Kiválasztva / Exportálva / Feldolgozásra vár** számlálók; **Összes kijelölése** (a szűrés minden
+   találata, minden oldalon), **Még nem exportáltak kijelölése**, **Kijelölés törlése**. A táblázatban
+   (Kiválasztás · Beérkezés időpontja · Feladó · Tárgy · Feldolgozási állapot · Fuvarkérés? · 👁 Megnyitás) a
+   leveleket egyenként is ki lehet jelölni, a 👁 oszloppal a teljes tartalom megtekinthető. Állapot: *Új*,
+   *Exportálva*, *Ellenőrzendő*, *Hiányos*, *Külön feldolgozást igényel* (a táblázat technikai lapja alapján).
+5. **📤 Kiválasztott levelek exportálása (N)** – a meglévő AI-modul (Claude) kinyeri és ellenőrzi az adatokat, és a
+   táblázatba menti őket (lásd [Google Sheets-integráció](#google-sheets-integráció)); folyamatjelző mutatja, hol tart
+   („Feldolgozás: 3/5”) és melyik lépést végzi. A már exportált levelek AI-hívás nélkül kimaradnak; egy levél hibája
+   nem érinti a többit, és később duplikáció nélkül újra exportálható. A végén a **⏱️ Mérés** táblázat a lépések
+   valós idejét mutatja. A kalkulátor űrlapjai ekkor még nem változnak.
+6. **Google Sheets – Beérkezett fuvarajánlat-kérések**: sor kiválasztása → betöltés a Rakomány és a Fuvardíj fülre →
    halmozhatóság, forgathatóság (és ha kell, ország) megerősítése → **✅ Megerősítés és számítás**: párhuzamos
    rakomány- és távolságszámítás, majd díj és szerkeszthető, letölthető fuvarajánlat-tervezet.
 6. **🔄 Ajánlat frissítése** – a Fuvardíj fülön módosított paraméterekkel (vagy kézzel megadott km-rel) újraszámol;
@@ -252,6 +261,14 @@ szolgáltatásfiókjáé, és csak a vele megosztott táblázatra terjed ki (`sp
 adatot tartalmaz, ezért a szakasz csak csatlakoztatott Gmail-fiókkal érhető el; az `engedelyezett_cimek` megadásával
 ez tovább szűkíthető. Kulcs, token vagy titok nem kerül a GitHubra (`.gitignore`: `.streamlit/secrets.toml`).
 
+### Sebesség
+
+A kötegelt export a levelek letöltését és AI-kinyerését párhuzamosan futtatja (alapértelmezés: 3 levél egyszerre;
+Secretsben vagy környezeti változóban `AI_PARHUZAMOS = 1…8`). Alacsony Anthropic-díjszinten a percenkénti
+tokenkorlát szűk – ha sok „kéréskorlát” hibát lát, csökkentse az értéket; a hibás levelek később duplikáció nélkül
+újra exportálhatók. A Sheets-írás levelenként egyetlen, atomikus kérés. Mérési eredmények és a lassúság feltárt
+okai: [meres/EREDMENY.md](meres/EREDMENY.md).
+
 ### Automatikus háttérfeldolgozás (előkészítve)
 
 A `hatter_feldolgozas.py` Streamlit nélkül futtatható: egy kör lekéri a legutóbbi leveleket, a felismert
@@ -311,8 +328,10 @@ A tároló közvetlenül telepíthető: **Create app** → tároló, `main` ág,
 | `email_schema.py` | Kinyert fuvarigény adatszerkezete (érték / megbízhatóság / megjegyzés) |
 | `email_samples.py` | Mintalevelek és rögzített eredményük (teszt üzemmód, tesztek) |
 | `email_extraction.py` | AI-hívás (Anthropic/Claude), séma, gyorsítótár, hibakezelés |
-| `sheets_client.py` | Google Sheets API: `SheetsKonfig`, `konfig_betoltese`, `munkamenet` (szolgáltatásfiók), `SheetsKliens` (`elokeszites`, `fo_sorok`, `tech_sorok`, `hozzaadas`) |
-| `sheets_export.py` | Gmail → AI → validálás → táblázat: `fuvar_azonosito`, `egysegtomeg`, `export_osszeallitasa`, `level_exportalasa`, `exportalt_azonositok`, `sorok_osszekapcsolasa`, `betoltendo` |
+| `sheets_client.py` | Google Sheets API: `SheetsKonfig`, `konfig_betoltese`, `munkamenet` (szolgáltatásfiók), `SheetsKliens` (`elokeszites`, `mindket_lap` – egy olvasás, `atomikus_hozzaadas` – egy írás, `fo_sorok`, `tech_sorok`, `hozzaadas`) |
+| `gmail_lista.py` | A levéllista logikája: dátumszűrés (`idoszak_tartomany`, magyar idő), állapotok (`allapot`), számlálók (`szamok`), kijelölés (`tabla_szerkesztes`, `nem_exportaltak`), lapozás |
+| `meres/teljesitmeny_meres.py` | Teljesítménymérés (API-hívásszámok, szimulált késleltetéssel mért idő) – eredmény: `meres/EREDMENY.md` |
+| `sheets_export.py` | Gmail → AI → validálás → táblázat: `fuvar_azonosito`, `egysegtomeg`, `export_osszeallitasa`, `level_exportalasa`, `kotegelt_exportalas` (párhuzamos, atomikus írással), `allapot_index`, `exportalt_azonositok`, `sorok_osszekapcsolasa`, `betoltendo` |
 | `hatter_feldolgozas.py` | Háttérfeldolgozás (Cloud Run / Scheduler / Pub/Sub előkészítés): `feldolgozasi_kor`, `kornyezetbol_futtatas`, `main` |
 | `ai_adat_validacio.py` | Az AI-adatok központi validálása és típuskonverziója: számmezők (tartománnyal), logikai és felsorolt mezők; érvénytelen érték → hiányzó + magyar hibaüzenet, önkényes alapérték nélkül |
 | `email_mapping.py` | Kitöltési terv: a jóváhagyott adatlap → a kalkulátor mezői (Streamlit-független) |

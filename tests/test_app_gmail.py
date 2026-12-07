@@ -15,7 +15,7 @@ from email_schema import Bizonyossag, KinyertMezo
 
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
 GMAIL_MOD = "📬 Gmail-fiókból"
-LEKERES = "📥 Utolsó 10 e-mail lekérése"
+KERESES = "🔎 Levelek keresése"
 TITKOK = {"client_id": "kliens.apps.googleusercontent.com", "client_secret": "TITKOS-KLIENSKULCS",
           "redirect_uri": "https://fuvar.example/"}
 
@@ -54,7 +54,9 @@ def gmail(monkeypatch):
     monkeypatch.setattr(go, "kod_csere", kod_csere)
     monkeypatch.setattr(go, "visszavonas", lambda token, **_: naplo["visszavonas"].append(token.refresh_token))
     monkeypatch.setattr(gc, "profil_cim", lambda token, **_: "fuvar@example.com")
-    monkeypatch.setattr(gc, "utolso_levelek", lambda token, db=10, **_: [gc.LevelFej(**vars(lv)) for lv in LEVELEK])
+    monkeypatch.setattr(gc, "azonositok_lekerese", lambda token, q="", **_: gc.AzonositoLista([lv.id for lv in LEVELEK]))
+    monkeypatch.setattr(gc, "fejlecek_lekerese", lambda token, idk, **_: [gc.LevelFej(**vars(lv)) for lv in LEVELEK
+                                                                          if lv.id in idk])
     monkeypatch.setattr(gc, "level_lekerese",
                         lambda token, i, **_: gc.Level(i, "Kiss Péter <kiss@example.com>", "", "", BUDAPEST_MUNCHEN.szoveg))
     monkeypatch.setattr(ee, "fuvarigeny_kinyerese", kinyeres)
@@ -139,8 +141,8 @@ def test_sikertelen_hitelesites(gmail, query, minta):
 def test_gmail_api_hiba(gmail, monkeypatch, hiba, leval):
     def hibas(*a, **kw):
         raise hiba
-    monkeypatch.setattr(gc, "utolso_levelek", hibas)
-    at = kattint(csatlakoztatott(gmail), LEKERES)
+    monkeypatch.setattr(gc, "azonositok_lekerese", hibas)
+    at = kattint(csatlakoztatott(gmail), KERESES)
     assert str(hiba) in szoveg(at)
     assert ("gmail_token" not in at.session_state) is leval
 
@@ -149,20 +151,20 @@ def test_lejart_token_frissitese_es_sikertelen_frissites(gmail, monkeypatch):
     at = csatlakoztatott(gmail)
     at.session_state["gmail_token"] = go.Token("REGI", time.time() - 10, "FRISSITO")
     monkeypatch.setattr(go, "frissites", lambda konfig, token, **_: go.Token("UJ", time.time() + 3600, token.refresh_token))
-    at = kattint(at, LEKERES)
-    assert at.session_state["gmail_token"].access_token == "UJ" and at.dataframe
+    at = kattint(at, KERESES)
+    assert at.session_state["gmail_token"].access_token == "UJ" and at.session_state["gmail_talalat"]["idk"]
 
     # Frissítő token nélkül a valódi `frissites` újracsatlakoztatást kér (hálózati hívás nélkül).
     monkeypatch.undo()
     at.session_state["gmail_token"] = go.Token("REGI", time.time() - 10, None)
-    at = kattint(at, LEKERES)
+    at = kattint(at, KERESES)
     assert "gmail_token" not in at.session_state and "lejárt" in szoveg(at)
 
 
 def test_levalasztas_visszavonja_a_hozzaferest(gmail):
-    at = kattint(kattint(csatlakoztatott(gmail), LEKERES), "Leválasztás")
+    at = kattint(kattint(csatlakoztatott(gmail), KERESES), "Leválasztás")
     assert gmail["visszavonas"] == ["FRISSITO"]
-    for kulcs in ("gmail_token", "gmail_cim", "gmail_levelek"):
+    for kulcs in ("gmail_token", "gmail_cim", "gmail_talalat", "gmail_fejek"):
         assert kulcs not in at.session_state
     assert "leválasztva" in szoveg(at) and at.get("link_button")
 
@@ -172,4 +174,4 @@ def test_munkamenetek_elkulonulnek(gmail):
     elso = csatlakoztatott(gmail)
     assert "gmail_token" in elso.session_state
     masik = indit()
-    assert "gmail_token" not in masik.session_state and "gmail_levelek" not in masik.session_state
+    assert "gmail_token" not in masik.session_state and "gmail_talalat" not in masik.session_state

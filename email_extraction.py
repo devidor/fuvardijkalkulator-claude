@@ -253,7 +253,8 @@ def _szigoru_sema_elutasitva(exc: Exception) -> bool:
 
 
 def _hivja_a_modellt(szoveg: str, api_kulcs: str, modell: str) -> dict:
-    client = anthropic.Anthropic(api_key=api_kulcs)
+    # Kéréskorlátnál (429) és átmeneti hibánál az SDK a retry-after szerint újrapróbál (párhuzamos kötegnél fontos).
+    client = anthropic.Anthropic(api_key=api_kulcs, max_retries=4)
     keres = dict(
         model=modell,
         max_tokens=MAX_TOKENS,
@@ -261,7 +262,9 @@ def _hivja_a_modellt(szoveg: str, api_kulcs: str, modell: str) -> dict:
         # ("tool"/"any") – mindkettő HTTP 400. Az eszközhívást a rendszerprompt írja elő; a szigorú
         # (strict) séma garantálja a bemenet szerkezetét.
         output_config={"effort": EFFORT},
-        system=RENDSZERUZENET,
+        # A rendszerprompt és az eszközséma minden levélnél azonos: gyorsítótárazva (prompt caching) a
+        # második levéltől kevesebb a feldolgozandó bemenet – gyorsabb és olcsóbb, a kimenet nem változik.
+        system=[{"type": "text", "text": RENDSZERUZENET, "cache_control": {"type": "ephemeral"}}],
         tools=[FUVARIGENY_ESZKOZ],
         tool_choice={"type": "auto"},
         messages=[{"role": "user", "content": szoveg}],

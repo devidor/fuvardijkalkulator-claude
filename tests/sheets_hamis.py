@@ -16,6 +16,14 @@ class Valasz:
         return self._adat
 
 
+def _ertek(cella: dict):
+    ertek = (cella or {}).get("userEnteredValue") or {}
+    for kulcs in ("stringValue", "numberValue", "boolValue"):
+        if kulcs in ertek:
+            return ertek[kulcs]
+    return ""
+
+
 def _oszlop(betu: str) -> int:
     return ord(betu.upper()) - ord("A")
 
@@ -45,12 +53,30 @@ class HamisSheets:
         if ut == "" and method == "GET":
             return Valasz(200, {"sheets": [{"properties": {"title": t, "sheetId": i}} for t, i in self.lap_idk.items()]})
         if ut == ":batchUpdate":
+            id_szerint = {i: t for t, i in self.lap_idk.items()}
+            for k in json["requests"]:  # atomikus: előbb ellenőrzés, aztán végrehajtás
+                if "appendCells" in k and k["appendCells"]["sheetId"] not in id_szerint:
+                    return Valasz(400, {"error": {"message": "No grid with id"}})
             for k in json["requests"]:
                 if "addSheet" in k:
                     self.lap_hozzaadasa(k["addSheet"]["properties"]["title"])
+                elif "appendCells" in k:
+                    lap = id_szerint[k["appendCells"]["sheetId"]]
+                    for sor in k["appendCells"]["rows"]:
+                        self.lapok[lap].append([_ertek(c) for c in sor["values"]])
                 else:
                     self.formazasok.append(k)
             return Valasz(200, {})
+        if ut == "/values:batchGet":
+            eredmeny = []
+            for tartomany in params["ranges"]:
+                lap, cellak = re.fullmatch(r"'(.+)'!(.+)", tartomany).groups()
+                # A belső segédhívás nem külön kérés: közvetlenül az alaposztályé (a mérő alosztály se számolja).
+                v = HamisSheets.request(self, "GET", f"{alap}/values/{urllib.parse.quote(tartomany, safe='')}",
+                                        params={"valueRenderOption": "UNFORMATTED_VALUE"})
+                self.hivasok.pop()
+                eredmeny.append({"range": tartomany, **v.json()})
+            return Valasz(200, {"valueRanges": eredmeny})
         m = re.fullmatch(r"/values/([^:]+)(:append)?", ut)
         assert m, ut
         tartomany = urllib.parse.unquote(m.group(1))

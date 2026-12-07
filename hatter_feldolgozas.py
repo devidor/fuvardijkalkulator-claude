@@ -54,30 +54,19 @@ def feldolgozasi_kor(gmail_token: str, kliens: sc.SheetsKliens, kinyero: Callabl
     kinyero = kinyero or ee.fuvarigeny_kinyerese
     lista = lista or gc.utolso_levelek
     o = Osszesites()
-    kliens.elokeszites()
-    exportalt_uzenetek, _ = sx.exportalt_azonositok(kliens)
+    jeloltek = []
     for fej in lista(gmail_token, db):
         if csak_fuvarkeres and not fej.fuvar_keres:
             o.nem_fuvarkeres += 1
-            continue
-        if fej.id in exportalt_uzenetek:
-            o.duplikalt += 1
-            continue
-        try:
-            eredmeny = sx.level_exportalasa(gmail_token, fej.id, kliens, kinyero, lekero=lekero)
-        except gc.GmailHiba as exc:
-            if exc.ujrahitelesites:
-                raise
-            o.hibak.append(f"{sx.fuvar_azonosito(fej.id)}: {exc}")
-            continue
-        except (ee.KinyerasiHiba, sx.ExportHiba) as exc:
-            o.hibak.append(f"{sx.fuvar_azonosito(fej.id)}: {exc}")
-            continue
-        if eredmeny.duplikalt and not eredmeny.potolt_tech:
-            o.duplikalt += 1
         else:
-            o.exportalt.append(eredmeny.fuvar_id)
-            exportalt_uzenetek.add(fej.id)
+            jeloltek.append(fej.id)
+    # Ugyanaz a kötegelt, párhuzamos exportálás, mint a felületen (egyszeri duplikációs index, atomikus írás).
+    koteg = sx.kotegelt_exportalas(gmail_token, jeloltek, kliens, kinyero, lekero=lekero)
+    if koteg.ujrahitelesites:
+        raise gc.GmailHiba("A Gmail-engedély lejárt vagy visszavonták – újra kell hitelesíteni.", True)
+    o.duplikalt = len(koteg.duplikalt)
+    o.exportalt = [e.fuvar_id for e in koteg.sikeres]
+    o.hibak = [f"{sx.fuvar_azonosito(uid)}: {uzenet}" for uid, uzenet in koteg.hibak]
     return o
 
 
