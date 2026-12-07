@@ -1,0 +1,5 @@
+      utána     12.7 s  {'gmail_list': 1, 'gmail_get': 51, 'oauth_token': 1, 'sheets_olvas': 6, 'ai': 1, 'sheets_ir': 1}
+      utána     21.4 s  {'gmail_list': 1, 'gmail_get': 55, 'oauth_token': 1, 'sheets_olvas': 6, 'ai': 5, 'sheets_ir': 5}
+      utána     37.3 s  {'gmail_list': 1, 'gmail_get': 60, 'oauth_token': 1, 'sheets_olvas': 6, 'ai': 10, 'sheets_ir': 10}
+      utána    144.8 s  {'gmail_list': 1, 'gmail_get': 100, 'oauth_token': 1, 'sheets_olvas': 6, 'ai': 50, 'sheets_ir': 50}
+| E-mailek | Előtte | Utána | Gyorsulás | Sheets-hívás (előtte → utána) | Gmail-hívás | AI-hívás |

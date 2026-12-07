@@ -181,7 +181,7 @@ def test_api_keres_parameterei_ervenyesek_a_modellhez(monkeypatch):
     kapott = {}
 
     class HamisKliens:
-        def __init__(self, api_key):
+        def __init__(self, api_key, **kw):
             self.messages = self
 
         def create(self, **kw):
@@ -195,6 +195,9 @@ def test_api_keres_parameterei_ervenyesek_a_modellhez(monkeypatch):
     assert kapott["tool_choice"] == {"type": "auto"}
     assert kapott["max_tokens"] >= 16000 and kapott["output_config"] == {"effort": "medium"}
     assert kapott["model"] == "claude-sonnet-5-5"
+    # Prompt-gyorsítótár: a változatlan rendszerprompt (és előtte az eszközséma) cache-elve.
+    assert kapott["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert kapott["system"][0]["text"] == ee.RENDSZERUZENET
 
 
 def test_api_hiba_pontos_uzenete():
@@ -214,7 +217,7 @@ def test_megszakadt_vagy_elutasitott_valasz(monkeypatch):
     class HamisKliens:
         stop = "max_tokens"
 
-        def __init__(self, api_key):
+        def __init__(self, api_key, **kw):
             self.messages = self
 
         def create(self, **kw):
@@ -341,7 +344,7 @@ def test_szigoru_sema_elutasitasa_eseten_ujraprobalas_strict_nelkul(monkeypatch)
     hivasok = []
 
     class Kliens:
-        def __init__(self, api_key):
+        def __init__(self, api_key, **kw):
             self.messages = self
 
         def create(self, **kw):
@@ -364,7 +367,7 @@ def test_mas_400_hiba_nem_probal_ujra(monkeypatch):
     hivasok = []
 
     class Kliens:
-        def __init__(self, api_key):
+        def __init__(self, api_key, **kw):
             self.messages = self
 
         def create(self, **kw):

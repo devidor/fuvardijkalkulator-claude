@@ -11,7 +11,7 @@ import logging
 import os
 import time
 from dataclasses import astuple
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import streamlit as st
@@ -25,6 +25,7 @@ import email_mapping as em
 import country_detect as cd
 import freight_pricing as fp
 import gmail_client as gc
+import gmail_lista as gl
 import gmail_oauth as go
 import postal_lookup as irszk
 import rate_tables as rt
@@ -868,7 +869,9 @@ def ajanlat_frissitese() -> None:
 
 BEMENET_KEZI = "✍️ Kézi beillesztés"
 BEMENET_GMAIL = "📬 Gmail-fiókból"
-GMAIL_KULCSOK = ("gmail_token", "gmail_cim", "gmail_levelek", "gmail_valasztott", "gmail_auth", "gmail_level")
+GMAIL_KULCSOK = ("gmail_token", "gmail_cim", "gmail_auth", "gmail_talalat", "gmail_kijelolt", "gmail_fejek",
+                 "gmail_oldal", "gmail_megnyitott", "gmail_tartalom", "gmail_export_eredmeny")
+GMAIL_FEJ_CACHE = 2000  # ennyi levélfejléc marad a munkamenetben (lapozáskor nem kell újra letölteni)
 
 
 def gmail_konfig() -> go.OAuthKonfig | None:
@@ -979,67 +982,177 @@ def gmail_auth_url(konfig: go.OAuthKonfig) -> str:
     return adat[0]
 
 
+def gmail_sheets_index_frissites() -> None:
+    """A táblázat állapotindexe (exportált levelek) és listája – egyetlen Sheets-olvasással."""
+    konfig = sheets_konfig()
+    if not konfig or not sheets_engedelyezett(konfig):
+        st.session_state["sheets_index"] = None
+        return
+    try:
+        st.session_state["sheets_fuvarok"] = sheets_fuvarok_olvasasa(sheets_kliens(konfig))
+    except sc.SheetsHiba as exc:
+        st.session_state["sheets_index"] = None
+        gmail_uzenet("figyelmeztetes", f"A táblázat állapota nem olvasható, a levelek állapota nem látszik: {exc}")
+
+
+def gmail_fejlecek_betoltese() -> None:
+    """Az aktuális oldal hiányzó fejléceinek lekérése (párhuzamosan); a már letöltöttek a munkamenetben maradnak."""
+    s_ = st.session_state
+    talalat = s_.get("gmail_talalat")
+    token = gmail_hozzaferes()
+    if not talalat or not token:
+        return
+    cache: dict = s_.setdefault("gmail_fejek", {})
+    hianyzo = [i for i in gl.oldal_idk(talalat["idk"], s_.get("gmail_oldal", 0)) if i not in cache]
+    if not hianyzo:
+        return
+    try:
+        for fej in gc.fejlecek_lekerese(token, hianyzo):
+            cache[fej.id] = fej
+    except gc.GmailHiba as exc:
+        gmail_hiba_kezelese(exc)
+    while len(cache) > GMAIL_FEJ_CACHE:
+        cache.pop(next(iter(cache)))
+
+
 @hibaturo
-def gmail_levelek_lekerese() -> None:
+def gmail_kereses() -> None:
+    """Szűrés a Gmail-lekérdezésben (dátum, magyar időzóna): a találatok azonosítói + az első oldal fejlécei."""
     s_ = st.session_state
     token = gmail_hozzaferes()
     if not token:
         return
+    tol, ig = gl.idoszak_tartomany(s_.get("gmail_idoszak") or gl.ALAP_IDOSZAK, gl.ma_budapest(),
+                                   s_.get("gmail_tol"), s_.get("gmail_ig"))
     try:
-        levelek = gc.utolso_levelek(token, gc.LEVELEK_SZAMA)
+        lista = gc.azonositok_lekerese(token, gc.lekerdezes(tol, ig))
     except gc.GmailHiba as exc:
         gmail_hiba_kezelese(exc)
         return
-    s_["gmail_levelek"] = levelek
-    fuvar = [lv.id for lv in levelek if lv.fuvar_keres]
-    s_["gmail_valasztott"] = fuvar[0] if fuvar else (levelek[0].id if levelek else None)
+    s_["gmail_talalat"] = {"idk": lista.idk, "csonkolt": lista.csonkolt, "cimke": gl.tartomany_cimke(tol, ig)}
+    s_["gmail_kijelolt"] = set()
+    s_["gmail_oldal"] = 0
+    s_["gmail_megnyitott"] = None
+    s_.pop("gmail_export_eredmeny", None)
+    gmail_tabla_uj_verzio()
+    gmail_sheets_index_frissites()
+    gmail_fejlecek_betoltese()
+
+
+def gmail_tabla_uj_verzio() -> None:
+    st.session_state["gmail_tabla_verzio"] = st.session_state.get("gmail_tabla_verzio", 0) + 1
+
+
+def gmail_oldal_valtas(lepes: int) -> None:
+    s_ = st.session_state
+    talalat = s_.get("gmail_talalat") or {"idk": []}
+    s_["gmail_oldal"] = min(max(0, s_.get("gmail_oldal", 0) + lepes), gl.oldalak_szama(len(talalat["idk"])) - 1)
+    gmail_tabla_uj_verzio()
+    gmail_fejlecek_betoltese()
+
+
+def gmail_kijeloles(mod: str) -> None:
+    s_ = st.session_state
+    idk = (s_.get("gmail_talalat") or {}).get("idk", [])
+    if mod == "osszes":
+        s_["gmail_kijelolt"] = set(idk)
+    elif mod == "nem_exportalt":
+        s_["gmail_kijelolt"] = gl.nem_exportaltak(idk, s_.get("sheets_index"))
+    else:
+        s_["gmail_kijelolt"] = set()
+    gmail_tabla_uj_verzio()
+
+
+def gmail_tabla_valtozott(kulcs: str) -> None:
+    s_ = st.session_state
+    szerk = (s_.get(kulcs) or {}).get("edited_rows") or {}
+    talalat = s_.get("gmail_talalat") or {"idk": []}
+    valtozas = gl.tabla_szerkesztes(szerk, gl.oldal_idk(talalat["idk"], s_.get("gmail_oldal", 0)),
+                                    set(s_.get("gmail_kijelolt") or set()), s_.get("gmail_megnyitott"))
+    s_["gmail_kijelolt"] = valtozas.kijelolt
+    s_["gmail_megnyitott"] = valtozas.megnyitott
+    gmail_tabla_uj_verzio()  # a táblázat új alapállapotból rajzolódik (a kijelölés a munkamenetben van)
+
+
+def gmail_level_tartalma(uid: str) -> dict | None:
+    """A megnyitott levél teljes szövege (csak megnyitáskor töltődik le; a munkamenetben gyorsítótárazva)."""
+    s_ = st.session_state
+    cache: dict = s_.setdefault("gmail_tartalom", {})
+    if uid not in cache:
+        token = gmail_hozzaferes()
+        if not token:
+            return None
+        try:
+            level = gc.level_lekerese(token, uid)
+        except gc.GmailHiba as exc:
+            gmail_hiba_kezelese(exc)
+            return None
+        cache[uid] = {"felado": level.felado, "targy": level.targy, "datum": level.datum,
+                      "mellekletek": level.mellekletek, "szoveg": level.szoveg}
+        while len(cache) > 20:
+            cache.pop(next(iter(cache)))
+    return cache[uid]
+
+
+def ai_parhuzamos() -> int:
+    """Egyszerre feldolgozott levelek száma (AI_PARHUZAMOS környezeti változó vagy Secrets; 1–8, alap: 3)."""
+    ertek = os.environ.get("AI_PARHUZAMOS", "")
+    if not ertek:
+        try:
+            ertek = str(st.secrets.get("AI_PARHUZAMOS", ""))
+        except Exception:
+            ertek = ""
+    try:
+        return max(1, min(8, int(ertek)))
+    except ValueError:
+        return sx.PARHUZAMOS_FELDOLGOZAS
 
 
 @hibaturo
-def gmail_exportalas() -> None:
-    """A kiválasztott levél exportálása Google Sheets-be: Gmail → AI-kinyerés → validálás → táblázat.
-
-    Az AI által kinyert adatok NEM kerülnek a kalkulátor űrlapjaiba – csak a táblázatba; onnan a
-    „Google Sheets – Beérkezett fuvarajánlat-kérések” szakaszban tölthetők be.
-    """
+def gmail_koteg_export(idk: list[str]) -> None:
+    """A kiválasztott levelek exportálása folyamatjelzővel; az eredmény és a mérés a munkamenetbe kerül."""
     s_ = st.session_state
-    level_id = s_.get("gmail_valasztott")
     token = gmail_hozzaferes()
-    if not token or not level_id:
-        return
     konfig = sheets_konfig()
-    if not konfig or not sheets_engedelyezett(konfig):
-        gmail_uzenet("hiba", "A Google Sheets-exportálás nincs beállítva, vagy ez a Gmail-fiók nem jogosult rá.")
+    if not token or not konfig or not sheets_engedelyezett(konfig):
+        gmail_uzenet("hiba", "Az exportáláshoz csatlakoztatott (engedélyezett) Gmail-fiók és beállított "
+                             "Google Sheets kell.")
         return
     kliens = sheets_kliens(konfig)
+    hivas_elotte = kliens.hivasok
+    folyamat = st.progress(0.0, text=f"Feldolgozás: 0/{len(idk)}")
+    statusz = st.empty()
 
-    def lekero(token_, uzenet_id):
-        level = gc.level_lekerese(token_, uzenet_id)
-        s_["gmail_level"] = {"felado": level.felado, "targy": level.targy, "datum": level.datum,
-                             "mellekletek": level.mellekletek, "szoveg": gc.ai_bemenet(level)}
-        return level
+    def jelez(kesz: int, osszes: int, szoveg: str) -> None:
+        arany = kesz / osszes if osszes else 1.0
+        folyamat.progress(arany, text=f"Feldolgozás: {kesz}/{osszes} ({arany:.0%})")
+        statusz.caption(szoveg)
 
+    # Az API-kulcsot a fő szálon olvassuk ki (Streamlit Secrets), a párhuzamos szálak csak a kész értéket kapják.
+    kinyero = functools.partial(ee.fuvarigeny_kinyerese, api_kulcs=ee.api_kulcs_elerheto())
     try:
-        eredmeny = sx.level_exportalasa(token, level_id, kliens, ee.fuvarigeny_kinyerese, lekero=lekero)
-    except gc.GmailHiba as exc:
-        gmail_hiba_kezelese(exc)
+        e = sx.kotegelt_exportalas(token, idk, kliens, kinyero, visszajelzes=jelez, max_parhuzamos=ai_parhuzamos())
+    except sc.SheetsHiba as exc:
+        gmail_uzenet("hiba", f"Az exportálás nem indult el: {exc}")
         return
-    except (ee.KinyerasiHiba, sx.ExportHiba, sc.SheetsHiba) as exc:
-        gmail_uzenet("hiba", f"Az exportálás nem sikerült: {exc}")
-        return
-    if eredmeny.duplikalt and not eredmeny.potolt_tech:
-        gmail_uzenet("info", f"Ez a levél már szerepel a táblázatban ({eredmeny.fuvar_id}) – nem exportáltuk újra.")
-    else:
-        e = eredmeny.export
-        szoveg = (f"Exportálva a Google Sheets-be: {e.fuvar_id} ({len(e.fo_sorok)} sor) – állapot: {e.allapot}.")
-        if e.hianyzo:
-            szoveg += " Hiányzó (üresen hagyott) adatok: " + ", ".join(e.hianyzo) + "."
-        if e.ellenorzendo:
-            szoveg += " Ellenőrzendő: " + "; ".join(e.ellenorzendo) + "."
-        if eredmeny.potolt_tech:
-            szoveg += " (A fő sor már megvolt, csak a technikai adatokat pótoltuk.)"
-        gmail_uzenet("ok" if e.allapot == sx.ALLAPOT_KESZ else "figyelmeztetes", szoveg)
-    sheets_frissites()
+    sikeres_idk = {ex.export.tech_sorok[0][1] for ex in e.sikeres if ex.export and ex.export.tech_sorok}
+    s_["gmail_kijelolt"] = set(s_.get("gmail_kijelolt") or set()) - sikeres_idk - set(e.duplikalt)
+    index = s_.get("sheets_index")
+    if isinstance(index, dict):
+        for ex in e.sikeres:
+            for sor in ex.export.tech_sorok:
+                index[sor[1]] = sor[4]
+    s_["gmail_export_eredmeny"] = {
+        "sikeres": [(ex.fuvar_id, ex.export.allapot, len(ex.export.fo_sorok), ex.potolt_tech,
+                     "; ".join(ex.export.hianyzo + ex.export.ellenorzendo)) for ex in e.sikeres],
+        "duplikalt": len(e.duplikalt), "hibak": [(sx.fuvar_azonosito(u), h) for u, h in e.hibak],
+        "meres": e.meres, "sheets_hivas": kliens.hivasok - hivas_elotte, "ai_hivas": e.hivasok.get("AI", 0),
+        "sorok": e.sorok, "kivalasztott": len(idk),
+    }
+    if e.ujrahitelesites:
+        gmail_kapcsolat_bontasa("A Gmail-engedély lejárt vagy visszavonták – csatlakoztassa újra a fiókot.")
+    gmail_tabla_uj_verzio()
+    sheets_frissites()  # a lenti „Beérkezett fuvarajánlat-kérések” lista (1 Sheets-olvasás)
 
 
 # ---------------------------------------------------------------------------
@@ -1067,7 +1180,15 @@ def sheets_engedelyezett(konfig: sc.SheetsKonfig) -> bool:
 
 
 def sheets_kliens(konfig: sc.SheetsKonfig) -> sc.SheetsKliens:
-    return sc.SheetsKliens(konfig.spreadsheet_id, sc.munkamenet(konfig))
+    """Munkamenetenként egy kliens: a szolgáltatásfiók-tokent, a már ellenőrzött munkalapokat és azok
+    azonosítóit nem kéri le minden kattintásnál újra (korábban kattintásonként 2 token + 3 előkészítő olvasás)."""
+    s_ = st.session_state
+    kulcs = (konfig.spreadsheet_id, konfig.szolgaltatasfiok_cim)
+    tarolt = s_.get("_sheets_kliens")
+    if not tarolt or tarolt[0] != kulcs:
+        tarolt = (kulcs, sc.SheetsKliens(konfig.spreadsheet_id, sc.munkamenet(konfig)))
+        s_["_sheets_kliens"] = tarolt
+    return tarolt[1]
 
 
 def sheets_uzenet(szint: str, szoveg: str) -> None:
@@ -1075,8 +1196,15 @@ def sheets_uzenet(szint: str, szoveg: str) -> None:
 
 
 def sheets_fuvarok_olvasasa(kliens: sc.SheetsKliens) -> list[sx.FuvarSor]:
+    """A két munkalap egyetlen olvasással; közben a levéllista állapotindexe is frissül."""
     kliens.elokeszites()
-    return sx.sorok_osszekapcsolasa(kliens.fo_sorok(), kliens.tech_sorok())
+    try:
+        fo, tech = kliens.mindket_lap()
+    except sc.SheetsHiba:
+        st.session_state.pop("_sheets_kliens", None)  # pl. törölt munkalap: legközelebb újra ellenőrizzük
+        raise
+    st.session_state["sheets_index"] = sx.allapot_index(fo, tech)[0]
+    return sx.sorok_osszekapcsolasa(fo, tech)
 
 
 @hibaturo
@@ -1317,7 +1445,7 @@ GMAIL_UZENET_SZINT = {"ok": "ok", "info": "info", "hiba": "hiba", "figyelmeztete
 
 
 def gmail_felulet() -> None:
-    """Gmail-beolvasás: csatlakoztatás, utolsó 10 levél, felismerés, kiválasztás, feldolgozás, leválasztás."""
+    """Gmail: csatlakoztatás, majd szűrt, lapozott levéllista, kijelölés és csoportos exportálás."""
     s_ = st.session_state
     uzenet = s_.pop("gmail_uzenet", None)
     if uzenet:
@@ -1338,40 +1466,144 @@ def gmail_felulet() -> None:
     c1, c2 = st.columns([3, 1], vertical_alignment="center")
     c1.markdown(f"Csatlakoztatott Gmail-fiók: `{s_.get('gmail_cim') or 'ismeretlen cím'}`")
     c2.button("Leválasztás", on_click=gmail_levalasztas, width="stretch")
-    st.button(f"📥 Utolsó {gc.LEVELEK_SZAMA} e-mail lekérése", on_click=gmail_levelek_lekerese)
+    gmail_lista_felulet()
 
-    levelek: list[gc.LevelFej] | None = s_.get("gmail_levelek")
-    if levelek is not None:
-        if not levelek:
-            st.info("A beérkezett levelek között nincs megjeleníthető üzenet.")
-        else:
-            st.dataframe(pd.DataFrame([{
-                "Fuvarajánlat-kérés": "✅ valószínű" if lv.fuvar_keres else "–",
-                "Dátum": lv.datum, "Feladó": lv.felado, "Tárgy": lv.targy,
-                "Felismert jelek": ", ".join(lv.indokok),
-            } for lv in levelek]), hide_index=True, width="stretch")
-            cimkek = {lv.id: f"{'✅ ' if lv.fuvar_keres else ''}{lv.targy or '(nincs tárgy)'} – {lv.felado}"
-                      for lv in levelek}
-            if s_.get("gmail_valasztott") not in cimkek:
-                s_["gmail_valasztott"] = levelek[0].id
-            st.selectbox("Feldolgozandó e-mail", list(cimkek), format_func=cimkek.get, key="gmail_valasztott")
-            sheets_kesz = bool(sheets_konfig())
-            st.button("📤 E-mail exportálása Google Sheets-be", on_click=gmail_exportalas, type="primary",
-                      disabled=not sheets_kesz,
-                      help="A meglévő AI-modul kinyeri és ellenőrzi a fuvaradatokat, majd a Google Sheets-táblázatba "
-                           "menti őket (a kalkulátor űrlapjait nem tölti ki). Egy levél csak egyszer exportálható.")
-            if not sheets_kesz:
-                st.caption("Az exportáláshoz állítsa be a Google Sheets-integrációt (lásd lent).")
 
-    level = s_.get("gmail_level")
-    if level:
-        with st.expander(f"Exportált levél: {level['targy'] or '(nincs tárgy)'}"):
-            st.caption(f"Feladó: {level['felado']} · {level['datum']}")
-            if level["mellekletek"]:
-                st.caption("Mellékletek (nem kerültek feldolgozásra): " + ", ".join(level["mellekletek"]))
-            st.caption("Az AI-modulnak átadott tartalom (csak a tárgy és a szöveges törzs):")
-            st.code(level["szoveg"], language=None, wrap_lines=True)
+@st.fragment
+def gmail_lista_felulet() -> None:
+    """Dátumszűrés, találatok, kijelölés, levéllista, megtekintés és csoportos exportálás.
 
+    Fragmentként fut: a kijelölés, a lapozás és a megtekintés csak ezt a részt rajzolja újra, nem az egész
+    alkalmazást (rakományszámítás, díjszámítás). Az exportálás után a teljes oldal frissül.
+    """
+    s_ = st.session_state
+    uzenet = s_.pop("gmail_uzenet", None)
+    if uzenet:
+        st.markdown(uzenet_html(Uzenet(GMAIL_UZENET_SZINT.get(uzenet[0], "info"), uzenet[1])), unsafe_allow_html=True)
+    if not s_.get("gmail_token"):
+        st.rerun()  # közben lejárt / leválasztották
+
+    st.markdown("##### Dátumszűrés")
+    s_.setdefault("gmail_idoszak", gl.ALAP_IDOSZAK)
+    idoszak = st.segmented_control("Időszak", gl.IDOSZAKOK, key="gmail_idoszak", label_visibility="collapsed")
+    if idoszak == gl.IDOSZAK_EGYENI:
+        ma = gl.ma_budapest()
+        s_.setdefault("gmail_tol", ma - timedelta(days=6))
+        s_.setdefault("gmail_ig", ma)
+        d1, d2 = st.columns(2)
+        d1.date_input("Kezdő dátum", key="gmail_tol", format="YYYY.MM.DD", max_value=ma)
+        d2.date_input("Befejező dátum", key="gmail_ig", format="YYYY.MM.DD", max_value=ma)
+    st.button("🔎 Levelek keresése", on_click=gmail_kereses, type="primary")
+    st.caption("A szűrés a Gmail-lekérdezésben történik (magyar idő szerint); a lista csak a fejléceket tölti le, "
+               "a levél teljes szövegét megnyitáskor vagy exportáláskor.")
+
+    talalat = s_.get("gmail_talalat")
+    if not talalat:
+        return
+    st.divider()
+    idk: list[str] = talalat["idk"]
+    index = s_.get("sheets_index")
+    kijelolt: set = set(s_.get("gmail_kijelolt") or set())
+    sz = gl.szamok(idk, kijelolt, index)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Találatok", sz.talalat, help=f"Szűrés: {talalat['cimke']}")
+    m2.metric("Kiválasztva", sz.kivalasztva)
+    m3.metric("Exportálva", sz.exportalva if index is not None else "–")
+    m4.metric("Feldolgozásra vár", sz.var if index is not None else "–")
+    if talalat.get("csonkolt"):
+        st.warning(f"A szűrésnek {gc.MAX_AZONOSITO}-nél több levél felel meg – szűkítse a dátumtartományt.")
+    k1, k2, k3 = st.columns(3)
+    k1.button("Összes kijelölése", on_click=gmail_kijeloles, args=("osszes",), width="stretch",
+              help="Az aktuális szűrés összes találata, minden oldalon.")
+    k2.button("Még nem exportáltak kijelölése", on_click=gmail_kijeloles, args=("nem_exportalt",), width="stretch",
+              disabled=index is None)
+    k3.button("Kijelölés törlése", on_click=gmail_kijeloles, args=("torles",), width="stretch")
+    if not idk:
+        st.info(f"Nincs beérkezett levél ebben az időszakban ({talalat['cimke']}).")
+        return
+
+    st.markdown("##### E-mailek listája")
+    oldal = s_.get("gmail_oldal", 0)
+    oldal_azonositok = gl.oldal_idk(idk, oldal)
+    fejek: dict = s_.get("gmail_fejek") or {}
+    megnyitott = s_.get("gmail_megnyitott")
+    sorok = []
+    for uid in oldal_azonositok:
+        fej = fejek.get(uid)
+        sorok.append({
+            "Kiválasztás": uid in kijelolt,
+            "Beérkezés időpontja": gc.datum_szoveg(fej.erkezes_ms) if fej else "…",
+            "Feladó": fej.felado if fej else "…", "Tárgy": (fej.targy or "(nincs tárgy)") if fej else "…",
+            "Feldolgozási állapot": gl.allapot(uid, index),
+            "Fuvarkérés": ("✅" if fej.fuvar_keres else "–") if fej else "",
+            "Megnyitás": uid == megnyitott,
+        })
+    kulcs = f"gmail_tabla_{s_.get('gmail_tabla_verzio', 0)}"
+    st.data_editor(
+        pd.DataFrame(sorok), key=kulcs, on_change=gmail_tabla_valtozott, args=(kulcs,), hide_index=True,
+        width="stretch", disabled=["Beérkezés időpontja", "Feladó", "Tárgy", "Feldolgozási állapot", "Fuvarkérés"],
+        column_config={
+            "Kiválasztás": st.column_config.CheckboxColumn("Kiválasztás", width="small"),
+            "Megnyitás": st.column_config.CheckboxColumn("👁 Megnyitás", width="small",
+                                                         help="A levél teljes tartalmának megtekintése"),
+            "Fuvarkérés": st.column_config.TextColumn("Fuvarkérés?", width="small",
+                                                      help="Kulcsszavas felismerés – csak javaslat"),
+        })
+    oldalak = gl.oldalak_szama(len(idk))
+    if oldalak > 1:
+        l1, l2, l3 = st.columns([1, 2, 1], vertical_alignment="center")
+        l1.button("◀ Előző", on_click=gmail_oldal_valtas, args=(-1,), disabled=oldal == 0, width="stretch")
+        l2.caption(f"{oldal + 1}. oldal / {oldalak} · {len(oldal_azonositok)} levél ezen az oldalon")
+        l3.button("Következő ▶", on_click=gmail_oldal_valtas, args=(1,), disabled=oldal >= oldalak - 1, width="stretch")
+
+    if megnyitott:
+        tartalom = gmail_level_tartalma(megnyitott)
+        if tartalom:
+            with st.expander(f"✉️ {tartalom['targy'] or '(nincs tárgy)'}", expanded=True):
+                st.caption(f"Feladó: {tartalom['felado']} · {tartalom['datum']}")
+                if tartalom["mellekletek"]:
+                    st.caption("Mellékletek (nem kerülnek feldolgozásra): " + ", ".join(tartalom["mellekletek"]))
+                st.code(tartalom["szoveg"] or "(nincs szöveges tartalom)", language=None, wrap_lines=True)
+
+    st.divider()
+    sheets_kesz = bool(sheets_konfig()) and index is not None
+    if st.button(f"📤 Kiválasztott levelek exportálása ({len(kijelolt)})", type="primary",
+                 disabled=not kijelolt or not sheets_kesz, key="gmail_export_gomb",
+                 help="A kiválasztott levelekből a meglévő AI-modul kinyeri és ellenőrzi a fuvaradatokat, és a Google "
+                      "Sheets-be menti őket. A már exportált levelek kimaradnak (duplikáció nélkül)."):
+        gmail_koteg_export([i for i in idk if i in kijelolt] + sorted(kijelolt - set(idk)))
+        st.rerun()  # a teljes oldal (a lenti táblázatlista is) frissül
+    if not sheets_kesz:
+        st.caption("Az exportáláshoz állítsa be (és engedélyezze) a Google Sheets-integrációt – lásd lent.")
+
+    eredmeny = s_.get("gmail_export_eredmeny")
+    if eredmeny:
+        gmail_export_eredmeny_megjelenitese(eredmeny)
+
+
+def gmail_export_eredmeny_megjelenitese(e: dict) -> None:
+    uzenetek = []
+    if e["sikeres"]:
+        uzenetek.append(Uzenet("ok", f"Exportálva: {len(e['sikeres'])} levél, {e['sorok']} táblázatsor."))
+    if e["duplikalt"]:
+        uzenetek.append(Uzenet("info", f"{e['duplikalt']} levél már szerepelt a táblázatban – nem exportáltuk újra "
+                                       "(AI-hívás sem történt)."))
+    for fid, hiba in e["hibak"]:
+        uzenetek.append(Uzenet("hiba", f"{fid}: {hiba} – a levél nem került a táblázatba, később újra exportálható."))
+    uzenetek_megjelenitese(uzenetek)
+    if e["sikeres"]:
+        st.dataframe(pd.DataFrame([{"Fuvarazonosító": fid, "Állapot": allapot_, "Sorok": sorok_,
+                                    "Hiányzó (üresen hagyott) / ellenőrzendő": reszlet,
+                                    "Megjegyzés": "csak a technikai adat pótolva" if potolt else ""}
+                                   for fid, allapot_, sorok_, potolt, reszlet in e["sikeres"]]),
+                     hide_index=True, width="stretch")
+    with st.expander("⏱️ Mérés – az exportálás lépései"):
+        st.dataframe(pd.DataFrame(
+            [{"Lépés": nev, "Idő (s)": round(mp, 2)} for nev, mp in e["meres"].items()]
+            + [{"Lépés": "Google Sheets-hívások száma", "Idő (s)": e["sheets_hivas"]},
+               {"Lépés": "AI-hívások száma", "Idő (s)": e["ai_hivas"]}]), hide_index=True, width="stretch")
+        st.caption("A Gmail-letöltés és az AI-kinyerés ideje a párhuzamos szálak összesített ideje; az „összesen” a "
+                   "valós eltelt idő.")
 
 def sheets_felulet():
     """„Google Sheets – Beérkezett fuvarajánlat-kérések” szakasz. A számítási összefoglaló helyét adja vissza."""
@@ -2461,8 +2693,9 @@ with tab_sugo:
    mutatja az LDM-et, a km-t és az ajánlott árat, vagy azt, ami még hiányzik. A díjparamétereket (€/km, szorzó,
    profit, pótdíjak, árfolyam) az átadás soha nem módosítja, és a kézzel átírt mezőket csak megerősítés után írja felül.
    **Gmail-fiókból** (*E-mail forrása* → *📬 Gmail-fiókból*): *Gmail-fiók csatlakoztatása* (új lapon, csak olvasási
-   jog) → *Utolsó 10 e-mail lekérése* (a valószínű fuvarajánlat-kérések ✅ jelet kapnak) → válassza ki a levelet →
-   *E-mail exportálása Google Sheets-be*: az AI kinyeri és ellenőrzi a kilenc fuvaradatot (darab, méretek cm-ben,
+   jog) → *Dátumszűrés* (ma, tegnap, 7 nap, 30 nap, összes vagy egyéni tartomány) → *Levelek keresése* → a levéllistában
+   jelölje ki a leveleket (egyenként, az összeset vagy a még nem exportáltakat; a 👁 oszloppal a teljes levél
+   megtekinthető) → *Kiválasztott levelek exportálása*: az AI kinyeri és ellenőrzi a kilenc fuvaradatot (darab, méretek cm-ben,
    egységtömeg kg-ban, irányítószámok, települések), és a táblázatba menti – a kalkulátor űrlapjait nem tölti ki.
    A *Google Sheets – Beérkezett fuvarajánlat-kérések* szakaszban válasszon egy sort: az adatai betöltődnek a
    Rakomány és a Fuvardíj fülre. A táblázatban nem szereplő halmozhatóságot, forgathatóságot és a nem egyértelmű

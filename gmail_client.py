@@ -14,15 +14,19 @@ import base64
 import html
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
 from html.parser import HTMLParser
 from typing import Callable, Optional
+from zoneinfo import ZoneInfo
 
 import requests
 
 API = "https://gmail.googleapis.com/gmail/v1/users/me"
 IDOKORLAT_S = 20
 LEVELEK_SZAMA = 10
+PARHUZAMOS_LEKERES = 8  # egyszerre futó Gmail-kérések (a kvóta 250 egység/s; egy get 5 egység)
 MAX_AI_HOSSZ = 8000  # az AI-modul is ennyit dolgoz fel (email_extraction.MAX_LEVEL_HOSSZ)
 FELISMERESI_KUSZOB = 4
 MIN_JELEK = 2  # legalább ennyi különböző jel kell (pl. egy hírlevél „szállítás” szava kevés)
@@ -47,6 +51,7 @@ class LevelFej:
     kivonat: str
     pontszam: int = 0
     indokok: list[str] = field(default_factory=list)
+    erkezes_ms: int = 0  # a Gmail internalDate-je (a beérkezés időpontja, ms)
 
     @property
     def fuvar_keres(self) -> bool:
@@ -107,24 +112,101 @@ def _fejlec(fejlecek: list[dict], nev: str) -> str:
     return ""
 
 
+def _fej_letrehozasa(adat: dict, alap_id: str) -> LevelFej:
+    fejlecek = (adat.get("payload") or {}).get("headers") or []
+    try:
+        erkezes_ms = int(adat.get("internalDate") or 0)
+    except (TypeError, ValueError):
+        erkezes_ms = 0
+    fej = LevelFej(
+        id=str(adat.get("id", alap_id)),
+        felado=_fejlec(fejlecek, "From"),
+        targy=_fejlec(fejlecek, "Subject"),
+        datum=_fejlec(fejlecek, "Date"),
+        kivonat=html.unescape(str(adat.get("snippet", ""))),
+        erkezes_ms=erkezes_ms,
+    )
+    fej.pontszam, fej.indokok = fuvar_keres_pontszam(fej.targy, fej.kivonat)
+    return fej
+
+
+def fejlec_lekerese(token: str, level_id: str, get: Get = requests.get) -> LevelFej:
+    """Egy levél fejléce (feladó, tárgy, dátum, kivonat) – a törzs letöltése nélkül."""
+    adat = _get(get, f"messages/{level_id}", token,
+                {"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"],
+                 "fields": "id,internalDate,snippet,payload/headers"})
+    return _fej_letrehozasa(adat, level_id)
+
+
+def fejlecek_lekerese(token: str, level_idk: list[str], get: Get = requests.get,
+                      max_parhuzamos: int = PARHUZAMOS_LEKERES) -> list[LevelFej]:
+    """Több levél fejléce párhuzamosan (a sorrend megmarad). Csak olvasás; egymástól független kérések."""
+    if not level_idk:
+        return []
+    with ThreadPoolExecutor(max_workers=min(max_parhuzamos, len(level_idk)), thread_name_prefix="gmail") as vegrehajto:
+        return list(vegrehajto.map(lambda i: fejlec_lekerese(token, i, get), level_idk))
+
+
 def utolso_levelek(token: str, db: int = LEVELEK_SZAMA, get: Get = requests.get) -> list[LevelFej]:
     """A beérkezett levelek közül a legutóbbi `db` darab (fejléc + kivonat), felismerési pontszámmal."""
     lista = _get(get, "messages", token, {"maxResults": db, "labelIds": "INBOX"})
-    fejek = []
-    for elem in (lista.get("messages") or [])[:db]:
-        adat = _get(get, f"messages/{elem['id']}", token,
-                    {"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]})
-        fejlecek = (adat.get("payload") or {}).get("headers") or []
-        fej = LevelFej(
-            id=str(adat.get("id", elem["id"])),
-            felado=_fejlec(fejlecek, "From"),
-            targy=_fejlec(fejlecek, "Subject"),
-            datum=_fejlec(fejlecek, "Date"),
-            kivonat=html.unescape(str(adat.get("snippet", ""))),
-        )
-        fej.pontszam, fej.indokok = fuvar_keres_pontszam(fej.targy, fej.kivonat)
-        fejek.append(fej)
-    return fejek
+    idk = [str(e["id"]) for e in (lista.get("messages") or [])[:db]]
+    return fejlecek_lekerese(token, idk, get)
+
+
+# ---------------------------------------------------------------------------
+# Szűrt, lapozott lista (dátumszűrés már a Gmail-lekérdezésben, magyar időzóna szerint)
+# ---------------------------------------------------------------------------
+
+BUDAPEST = ZoneInfo("Europe/Budapest")
+AZONOSITO_OLDALMERET = 500  # messages.list maximuma – csak azonosítók, ezért olcsó
+MAX_AZONOSITO = 5000  # biztonsági korlát egy szűrés találataira
+
+
+def lekerdezes(tol: Optional[date] = None, ig: Optional[date] = None) -> str:
+    """Gmail-keresőkifejezés dátumtartományra (mindkét határ a nap egésze, Europe/Budapest szerint).
+
+    Az `after:`/`before:` epoch másodpercet kap, így a nap határa pontosan a magyar éjfél.
+    """
+    reszek = []
+    if tol:
+        reszek.append(f"after:{int(datetime.combine(tol, time.min, BUDAPEST).timestamp())}")
+    if ig:
+        reszek.append(f"before:{int(datetime.combine(ig + timedelta(days=1), time.min, BUDAPEST).timestamp())}")
+    return " ".join(reszek)
+
+
+@dataclass
+class AzonositoLista:
+    idk: list[str]
+    csonkolt: bool = False  # több találat volt, mint MAX_AZONOSITO
+
+
+def azonositok_lekerese(token: str, q: str = "", get: Get = requests.get,
+                        korlat: int = MAX_AZONOSITO) -> AzonositoLista:
+    """A szűrésnek megfelelő összes beérkezett levél azonosítója (újabbak elöl), fejléc és törzs nélkül."""
+    idk: list[str] = []
+    oldal_token = None
+    while True:
+        params = {"labelIds": "INBOX", "maxResults": AZONOSITO_OLDALMERET, "fields": "messages/id,nextPageToken"}
+        if q:
+            params["q"] = q
+        if oldal_token:
+            params["pageToken"] = oldal_token
+        valasz = _get(get, "messages", token, params)
+        idk += [str(m["id"]) for m in valasz.get("messages") or []]
+        oldal_token = valasz.get("nextPageToken")
+        if not oldal_token:
+            return AzonositoLista(idk[:korlat])
+        if len(idk) >= korlat:
+            return AzonositoLista(idk[:korlat], csonkolt=True)
+
+
+def datum_szoveg(erkezes_ms: int) -> str:
+    """„2026.12.07. 08:15” – magyar időzóna szerint."""
+    if not erkezes_ms:
+        return ""
+    return datetime.fromtimestamp(erkezes_ms / 1000, BUDAPEST).strftime("%Y.%m.%d. %H:%M")
 
 
 def level_lekerese(token: str, level_id: str, get: Get = requests.get) -> Level:

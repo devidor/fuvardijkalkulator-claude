@@ -10,6 +10,7 @@ A Gmail olvasási jogosultságát ez a modul nem érinti.
 
 from __future__ import annotations
 
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Protocol
@@ -94,19 +95,56 @@ def munkamenet(konfig: SheetsKonfig) -> Munkamenet:
     return AuthorizedSession(hitelesites)
 
 
+class _Kereskorlat(Exception):
+    pass
+
+
+def _cella(ertek) -> dict:
+    """Cellaérték a Sheets API-nak: a szöveg szöveg marad (irányítószám kezdő nullával), a szám szám."""
+    if ertek is None or ertek == "":
+        return {}
+    if isinstance(ertek, bool):
+        return {"userEnteredValue": {"boolValue": ertek}}
+    if isinstance(ertek, (int, float)):
+        return {"userEnteredValue": {"numberValue": ertek}}
+    return {"userEnteredValue": {"stringValue": str(ertek)}}
+
+
 def _tartomany(lap: str, cellak: str) -> str:
     return urllib.parse.quote(f"'{lap}'!{cellak}", safe="")
 
 
+UJRAPROBALAS_VARAKOZAS = (1.0, 3.0)  # 429 (kéréskorlát) esetén ennyi másodperc után próbálja újra
+
+
 class SheetsKliens:
-    def __init__(self, spreadsheet_id: str, session: Munkamenet):
+    """`elokeszitve`/`lap_idk`: a munkamenetben már ellenőrzött táblázatnál az előkészítő olvasások kimaradnak."""
+
+    def __init__(self, spreadsheet_id: str, session: Munkamenet, elokeszitve: bool = False,
+                 lap_idk: Optional[dict[str, int]] = None):
         self.spreadsheet_id = spreadsheet_id
         self.session = session
-        self._elokeszitve = False
+        self._elokeszitve = elokeszitve
+        self.lap_idk: Optional[dict[str, int]] = dict(lap_idk) if lap_idk else None
+        self.hivasok = 0  # mérés: elküldött Sheets-kérések száma
 
     # -- HTTP ----------------------------------------------------------------------------------
     def _hivas(self, metodus: str, utvonal: str, **kwargs) -> dict:
+        """429 (kéréskorlát) esetén legfeljebb kétszer újrapróbálja – ilyenkor a kérés biztosan nem hajtódott
+        végre, így írásnál sem okoz duplikációt. Más hibánál nem próbál újra (egy esetleg már végrehajtott
+        írás megismétlése duplikálna); a következő exportálást a duplikációszűrés teszi biztonságossá."""
+        for varakozas in (*UJRAPROBALAS_VARAKOZAS, None):
+            try:
+                return self._egy_hivas(metodus, utvonal, **kwargs)
+            except _Kereskorlat as exc:
+                if varakozas is None:
+                    raise SheetsHiba("A Google Sheets API kéréskorlátja elérve – próbálja újra kicsit később.") from exc
+                time.sleep(varakozas)
+        raise AssertionError("nem érhető el")  # pragma: no cover
+
+    def _egy_hivas(self, metodus: str, utvonal: str, **kwargs) -> dict:
         url = f"{API}/{self.spreadsheet_id}{utvonal}"
+        self.hivasok += 1
         try:
             valasz = self.session.request(metodus, url, timeout=IDOKORLAT_S, **kwargs)
         except requests.RequestException as exc:
@@ -132,14 +170,19 @@ class SheetsKliens:
         if valasz.status_code == 404:
             raise SheetsHiba("A táblázat nem található – ellenőrizze a spreadsheet_id értékét a Streamlit Secretsben.")
         if valasz.status_code == 429:
-            raise SheetsHiba("A Google Sheets API kéréskorlátja elérve – próbálja újra kicsit később.")
+            raise _Kereskorlat()
         raise SheetsHiba(f"A Google Sheets hibát adott vissza (HTTP {valasz.status_code})"
                          + (f": {uzenet}" if uzenet else "."))
 
     # -- Előkészítés --------------------------------------------------------------------------
     def lapok(self) -> dict[str, int]:
         adat = self._hivas("GET", "", params={"fields": "sheets.properties(sheetId,title)"})
-        return {s["properties"]["title"]: s["properties"]["sheetId"] for s in adat.get("sheets", [])}
+        self.lap_idk = {s["properties"]["title"]: s["properties"]["sheetId"] for s in adat.get("sheets", [])}
+        return dict(self.lap_idk)
+
+    @property
+    def elokeszitve(self) -> bool:
+        return self._elokeszitve
 
     def ertekek(self, lap: str, cellak: str) -> list[list]:
         adat = self._hivas("GET", f"/values/{_tartomany(lap, cellak)}",
@@ -190,6 +233,28 @@ class SheetsKliens:
 
     def tech_sorok(self) -> list[list]:
         return self.ertekek(TECH_LAP, "A2:J")
+
+    def mindket_lap(self) -> tuple[list[list], list[list]]:
+        """A fő és a technikai lap adatsorai egyetlen kéréssel (values:batchGet)."""
+        adat = self._hivas("GET", "/values:batchGet", params={
+            "ranges": [f"'{FO_LAP}'!A2:J", f"'{TECH_LAP}'!A2:J"], "valueRenderOption": "UNFORMATTED_VALUE"})
+        tartomanyok = adat.get("valueRanges") or [{}, {}]
+        tartomanyok += [{}] * (2 - len(tartomanyok))
+        return tartomanyok[0].get("values", []), tartomanyok[1].get("values", [])
+
+    def atomikus_hozzaadas(self, fo_sorok: list[list], tech_sorok: list[list]) -> None:
+        """A fő és a technikai sorok írása EGY batchUpdate-tel: vagy mind bekerül, vagy egyik sem
+        (a Sheets API a batchUpdate kéréseit atomikusan hajtja végre) – félig exportált levél nem marad."""
+        if not fo_sorok and not tech_sorok:
+            return
+        if not self.lap_idk or FO_LAP not in self.lap_idk or TECH_LAP not in self.lap_idk:
+            self.lapok()
+        keresek = []
+        for lap, sorok in ((FO_LAP, fo_sorok), (TECH_LAP, tech_sorok)):
+            if sorok:
+                keresek.append({"appendCells": {"sheetId": self.lap_idk[lap], "fields": "userEnteredValue",
+                                                "rows": [{"values": [_cella(c) for c in sor]} for sor in sorok]}})
+        self._hivas("POST", ":batchUpdate", json={"requests": keresek})
 
     def hozzaadas(self, lap: str, sorok: list[list]) -> None:
         if not sorok:
